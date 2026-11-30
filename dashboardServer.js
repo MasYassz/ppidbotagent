@@ -1,0 +1,2810 @@
+/**
+ * ====================================================================
+ * PORTAL ADMIN & MONITORING LIVE CHAT PPID KKP
+ * ====================================================================
+ * Modul web server mandiri untuk staf PPID, Pimpinan Eselon, dan Pusdatin KKP.
+ * 
+ * Fitur Utama:
+ * 1. Peningkatan Keamanan Autentikasi (Pusdatin): Login multi-role, session token, cookie HttpOnly.
+ * 2. Pemantauan Sesi Live Chat Pemohon (Eselon): Monitoring real-time, status antrean, & transkrip percakapan.
+ * 3. Manajemen Knowledge Base Visual: Tambah, edit, hapus FAQ instan tanpa koding.
+ * 4. Impor & Ekspor Data: Upload Excel (.xlsx) / JSON, unduh template resmi dinas.
+ * 5. Sinkronisasi Hot-Reload: Setiap pembaruan langsung aktif di bot WhatsApp tanpa restart.
+ * ====================================================================
+ */
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const ExcelJS = require('exceljs');
+
+const PORT = process.env.DASHBOARD_PORT || process.env.PORT || 3000;
+const FAQ_PATH = path.join(__dirname, 'faq.json');
+const BACKUP_DIR = path.join(__dirname, 'rekap_export');
+const REKAP_FILE = path.join(__dirname, 'rekap_harian.json');
+
+// Pastikan direktori backup tersedia
+if (!fs.existsSync(BACKUP_DIR)) {
+    try {
+        fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    } catch (e) {}
+}
+
+/**
+ * ====================================================================
+ * 🔒 MODUL KEAMANAN & AUTENTIKASI PUSDATIN KKP
+ * ====================================================================
+ */
+const USERS = [
+    {
+        username: process.env.DASHBOARD_ADMIN_USER || 'admin_ppid',
+        password: process.env.DASHBOARD_ADMIN_PASS || 'PpidKKP2026!',
+        role: 'admin',
+        displayName: 'Administrator PPID KKP'
+    },
+    {
+        username: process.env.DASHBOARD_LEADER_USER || 'pimpinan_kkp',
+        password: process.env.DASHBOARD_LEADER_PASS || 'BahariMaju2026!',
+        role: 'pimpinan',
+        displayName: 'Pimpinan Eselon KKP'
+    },
+    {
+        username: process.env.DASHBOARD_PUSDATIN_USER || 'pusdatin_kkp',
+        password: process.env.DASHBOARD_PUSDATIN_PASS || 'PusdatinSecure2026!',
+        role: 'pusdatin',
+        displayName: 'Tim Keamanan Pusdatin KKP'
+    }
+];
+
+// Penyimpanan sesi aktif (Token -> Data Sesi)
+const activeSessions = new Map();
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // Sesi berlaku 12 jam
+
+function parseCookies(req) {
+    const list = {};
+    const rc = req.headers.cookie;
+    if (rc) {
+        rc.split(';').forEach(cookie => {
+            const parts = cookie.split('=');
+            if (parts.length >= 2) {
+                list[parts.shift().trim()] = decodeURIComponent(parts.join('='));
+            }
+        });
+    }
+    return list;
+}
+
+function getAuthenticatedUser(req) {
+    // 1. Cek Header Authorization: Bearer <token>
+    const authHeader = req.headers.authorization;
+    let token = null;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+        token = authHeader.substring(7).trim();
+    }
+
+    // 2. Cek Cookie ppid_session jika tidak ada di header
+    if (!token) {
+        const cookies = parseCookies(req);
+        token = cookies['ppid_session'];
+    }
+
+    if (!token) return null;
+
+    const session = activeSessions.get(token);
+    if (!session) return null;
+
+    // Periksa masa kadaluarsa sesi
+    if (Date.now() > session.expiresAt) {
+        activeSessions.delete(token);
+        return null;
+    }
+
+    return session.user;
+}
+
+/**
+ * Verifikasi peran pengguna (Role-Based Access Control / RBAC)
+ * Role 'admin' & 'pusdatin' memiliki izin penuh modifikasi data.
+ * Role 'pimpinan' hanya memiliki izin pantau / baca (Read-Only).
+ */
+function checkUserRole(user, allowedRoles = ['admin', 'pusdatin']) {
+    if (!user || !user.role) return false;
+    return allowedRoles.includes(user.role);
+}
+
+/**
+ * Sanitasi karakter formula untuk mencegah CSV / Excel Formula Injection (CWE-1236)
+ * Menambahkan petik tunggal jika string diawali simbol formula: =, +, -, @, tab, newline
+ */
+function sanitizeExcelValue(val) {
+    if (val === null || val === undefined) return '';
+    const str = String(val);
+    if (/^[\=\+\-\@\t\r]/.test(str)) {
+        return `'${str}`;
+    }
+    return str;
+}
+
+/**
+ * ====================================================================
+ * 💬 KONEKTOR SUMBER DATA LIVE CHAT DARI MESIN BOT
+ * ====================================================================
+ */
+let liveChatDataSource = null;
+
+function setLiveChatDataSource(source) {
+    liveChatDataSource = source;
+    console.log('[DASHBOARD] Live Chat Data Source berhasil terhubung dengan mesin bot WhatsApp.');
+}
+
+/**
+ * Deteksi Alamat IP Lokal untuk Akses Antar-Divisi dalam Jaringan Kantor (LAN/Wi-Fi)
+ */
+function getLocalIpList() {
+    const interfaces = os.networkInterfaces();
+    const addresses = [];
+    for (const name of Object.keys(interfaces)) {
+        for (const iface of interfaces[name]) {
+            if (iface.family === 'IPv4' && !iface.internal) {
+                addresses.push(iface.address);
+            }
+        }
+    }
+    return addresses;
+}
+
+/**
+ * Baca database FAQ dari faq.json
+ */
+function readFaqFile() {
+    try {
+        if (!fs.existsSync(FAQ_PATH)) {
+            fs.writeFileSync(FAQ_PATH, '[]', 'utf8');
+            return [];
+        }
+        const raw = fs.readFileSync(FAQ_PATH, 'utf8');
+        return JSON.parse(raw);
+    } catch (err) {
+        console.error('[DASHBOARD] Gagal membaca faq.json:', err.message);
+        return [];
+    }
+}
+
+/**
+ * Tulis database ke faq.json dengan cadangan otomatis
+ */
+function writeFaqFileWithBackup(data, reason = 'update') {
+    try {
+        if (fs.existsSync(FAQ_PATH)) {
+            const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+            const backupFile = path.join(BACKUP_DIR, `faq_backup_${timestamp}_${reason}.json`);
+            fs.copyFileSync(FAQ_PATH, backupFile);
+        }
+        fs.writeFileSync(FAQ_PATH, JSON.stringify(data, null, 2), 'utf8');
+        return true;
+    } catch (err) {
+        console.error('[DASHBOARD] Gagal menulis faq.json:', err.message);
+        return false;
+    }
+}
+
+/**
+ * Parse JSON request body dengan limit ukuran aman
+ * Standar API JSON dibatasi 1MB, upload file besar diberi batas eksplisit hingga 50MB.
+ */
+function parseRequestBody(req, maxBytes = 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        let body = '';
+        let length = 0;
+        let rejected = false;
+
+        req.on('data', chunk => {
+            if (rejected) return;
+            length += chunk.length;
+            if (length > maxBytes) {
+                rejected = true;
+                req.destroy();
+                return reject(new Error(`Ukuran payload terlalu besar (Maksimal ${Math.round(maxBytes / (1024 * 1024))}MB)`));
+            }
+            body += chunk;
+        });
+        req.on('end', () => {
+            if (rejected) return;
+            if (!body) return resolve({});
+            try {
+                const parsed = JSON.parse(body);
+                resolve(parsed);
+            } catch (e) {
+                resolve({ rawBody: body });
+            }
+        });
+        req.on('error', err => {
+            if (!rejected) reject(err);
+        });
+    });
+}
+
+/**
+ * Generate File Excel Database FAQ Lengkap
+ */
+async function generateFaqExcelWorkbook(faqList) {
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'PPID KKP Dashboard Admin';
+    workbook.created = new Date();
+
+    const sheet = workbook.addWorksheet('Knowledge Base FAQ', {
+        views: [{ showGridLines: true }]
+    });
+
+    sheet.columns = [
+        { key: 'no', width: 6 },
+        { key: 'keywords', width: 35 },
+        { key: 'pertanyaan', width: 35 },
+        { key: 'answer', width: 65 },
+        { key: 'kategori', width: 18 },
+        { key: 'eselon', width: 22 }
+    ];
+
+    sheet.mergeCells('A1:F1');
+    const r1 = sheet.getCell('A1');
+    r1.value = 'DATABASE KNOWLEDGE BASE FAQ - ASISTEN VIRTUAL PPID KKP';
+    r1.font = { name: 'Segoe UI', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    r1.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0A2540' } };
+    r1.alignment = { vertical: 'middle', horizontal: 'center' };
+    sheet.getRow(1).height = 32;
+
+    const r2 = sheet.getRow(2);
+    r2.values = ['No', 'Kata Kunci (Koma)', 'Topik / Pertanyaan', 'Jawaban Resmi Bot', 'Kategori', 'Unit Eselon I'];
+    r2.height = 25;
+    r2.eachCell(cell => {
+        cell.font = { name: 'Segoe UI', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF005082' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+    });
+
+    let rowNum = 3;
+    faqList.forEach((item, idx) => {
+        const row = sheet.getRow(rowNum);
+        const kwText = Array.isArray(item.keywords) ? item.keywords.join(', ') : (item.keywords || '');
+        const ansText = item.answer || item.jawaban || '';
+        const qText = item.pertanyaan || item.topik || '-';
+        const catText = item.kategori || 'Informasi';
+        const eselonText = item.eselon || 'Setjen / PPID';
+
+        row.values = [
+            idx + 1,
+            sanitizeExcelValue(kwText),
+            sanitizeExcelValue(qText),
+            sanitizeExcelValue(ansText),
+            sanitizeExcelValue(catText),
+            sanitizeExcelValue(eselonText)
+        ];
+        row.height = 42;
+        row.eachCell((cell, colIdx) => {
+            cell.font = { name: 'Segoe UI', size: 9.5 };
+            cell.alignment = { vertical: 'top', wrapText: true };
+            if (colIdx === 1 || colIdx === 5 || colIdx === 6) {
+                cell.alignment = { vertical: 'top', horizontal: 'center', wrapText: true };
+            }
+        });
+        rowNum++;
+    });
+
+    return workbook;
+}
+
+/**
+ * Generate File Excel Template Kosong untuk Upload FAQ
+ */
+async function generateFaqTemplateWorkbook() {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Template Upload FAQ', {
+        views: [{ showGridLines: true }]
+    });
+
+    sheet.columns = [
+        { key: 'no', width: 6 },
+        { key: 'keywords', width: 35 },
+        { key: 'pertanyaan', width: 35 },
+        { key: 'answer', width: 65 },
+        { key: 'kategori', width: 18 },
+        { key: 'eselon', width: 22 }
+    ];
+
+    sheet.mergeCells('A1:F1');
+    const r1 = sheet.getCell('A1');
+    r1.value = 'TEMPLATE RESMI IMPORT FAQ - PPID KEMENTERIAN KELAUTAN DAN PERIKANAN';
+    r1.font = { name: 'Segoe UI', size: 12, bold: true, color: { argb: 'FFFFFFFF' } };
+    r1.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0A2540' } };
+    r1.alignment = { vertical: 'middle', horizontal: 'center' };
+    sheet.getRow(1).height = 30;
+
+    const rHeader = sheet.getRow(2);
+    rHeader.values = ['No', 'Kata Kunci (Koma)', 'Topik / Pertanyaan', 'Jawaban Resmi Bot', 'Kategori', 'Unit Eselon I'];
+    rHeader.height = 25;
+    rHeader.eachCell(cell => {
+        cell.font = { name: 'Segoe UI', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF005082' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+    });
+
+    const r2 = sheet.getRow(3);
+    r2.values = [
+        1,
+        'pentaru, beasiswa kkp, daftar taruna kkp, kuliah kkp',
+        'Pendaftaran Beasiswa Pendidikan KKP',
+        'Halo #SahabatBahari,\n\nPendaftaran beasiswa dan penerimaan taruna baru KKP dapat diakses melalui portal resmi:\n🌐 https://pentaru.kkp.go.id\n\nSalam hormat.',
+        'Informasi',
+        'BPPSDM'
+    ];
+    r2.height = 50;
+
+    return workbook;
+}
+
+/**
+ * ====================================================================
+ * ROUTER & HTTP REQUEST HANDLER
+ * ====================================================================
+ */
+async function handleRequest(req, res) {
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const pathname = parsedUrl.pathname;
+    const method = req.method.toUpperCase();
+
+    // CORS Headers
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+    if (method === 'OPTIONS') {
+        res.writeHead(204);
+        return res.end();
+    }
+
+    // ==========================================
+    // 1. ENDPOINT AUTENTIKASI: LOGIN (POST /api/auth/login)
+    // ==========================================
+    if (pathname === '/api/auth/login' && method === 'POST') {
+        try {
+            const body = await parseRequestBody(req, 100 * 1024);
+            const { username, password } = body;
+
+            const user = USERS.find(u => 
+                u.username === (username || '').trim() && 
+                u.password === (password || '')
+            );
+
+            if (!user) {
+                res.writeHead(401, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ 
+                    success: false, 
+                    message: 'Nama Pengguna (Username) atau Kata Sandi salah.' 
+                }));
+            }
+
+            // Buat secure session token
+            const token = crypto.randomBytes(32).toString('hex');
+            const sessionData = {
+                user: {
+                    username: user.username,
+                    role: user.role,
+                    displayName: user.displayName
+                },
+                createdAt: Date.now(),
+                expiresAt: Date.now() + SESSION_TTL_MS
+            };
+            activeSessions.set(token, sessionData);
+
+            res.setHeader('Set-Cookie', `ppid_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: true,
+                message: 'Login berhasil! Selamat datang di Portal PPID KKP.',
+                token: token,
+                user: sessionData.user
+            }));
+        } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 2. ENDPOINT AUTENTIKASI: LOGOUT (POST /api/auth/logout)
+    // ==========================================
+    if (pathname === '/api/auth/logout' && method === 'POST') {
+        const authHeader = req.headers.authorization;
+        let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : null;
+        if (!token) {
+            const cookies = parseCookies(req);
+            token = cookies['ppid_session'];
+        }
+
+        if (token) {
+            activeSessions.delete(token);
+        }
+
+        res.setHeader('Set-Cookie', 'ppid_session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, message: 'Anda telah berhasil keluar dari sistem.' }));
+    }
+
+    // ==========================================
+    // 3. ENDPOINT AUTENTIKASI: STATUS USER (GET /api/auth/me)
+    // ==========================================
+    if (pathname === '/api/auth/me' && method === 'GET') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Belum login atau sesi telah berakhir.' }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, user }));
+    }
+
+    // ==========================================
+    // 4. ENDPOINT MONITORING SISTEM (GET /api/status)
+    // ==========================================
+    if (pathname === '/api/status' && method === 'GET') {
+        const faqList = readFaqFile();
+        let totalRecords = 0;
+        let todayDate = new Date().toISOString().split('T')[0];
+        try {
+            if (fs.existsSync(REKAP_FILE)) {
+                const rekap = JSON.parse(fs.readFileSync(REKAP_FILE, 'utf8'));
+                todayDate = rekap.date || todayDate;
+                totalRecords = Object.keys(rekap.records || {}).length;
+            }
+        } catch (e) {}
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+            status: 'online',
+            service: 'Asisten Virtual WhatsApp PPID KKP',
+            totalFaq: faqList.length,
+            todayDate: todayDate,
+            todayRecords: totalRecords,
+            networkIps: getLocalIpList(),
+            port: PORT,
+            timestamp: new Date().toISOString()
+        }));
+    }
+
+    // ==========================================
+    // 5. ENDPOINT LIVE CHAT: DAFTAR SESI PEMOHON (GET /api/livechat/sessions)
+    // ==========================================
+    if (pathname === '/api/livechat/sessions' && method === 'GET') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        let records = {};
+        let todayDate = new Date().toISOString().split('T')[0];
+        try {
+            if (fs.existsSync(REKAP_FILE)) {
+                const raw = fs.readFileSync(REKAP_FILE, 'utf8');
+                const parsed = JSON.parse(raw);
+                records = parsed.records || {};
+                todayDate = parsed.date || todayDate;
+            }
+        } catch (e) {}
+
+        const activeCsPhones = liveChatDataSource && typeof liveChatDataSource.getActiveCsUsers === 'function'
+            ? liveChatDataSource.getActiveCsUsers()
+            : [];
+
+        const sessions = Object.values(records).map(r => {
+            const cleanPhone = (r.cleanPhone || (r.phone ? r.phone.replace(/\D/g, '') : '')).toString();
+            const isLiveCs = activeCsPhones.includes(cleanPhone) || (r.sumberJawaban === 'MANUSIA' && !r.isClosed);
+            const isPending = (r.status || '').toLowerCase() === 'pending';
+
+            let statusLabel = 'Selesai';
+            if (isLiveCs) statusLabel = 'Live Chat Petugas';
+            else if (isPending) statusLabel = 'Menunggu Petugas';
+            else if (r.sumberJawaban === 'BOT') statusLabel = 'Asisten AI';
+
+            return {
+                id: r.id,
+                phone: r.phone || cleanPhone,
+                cleanPhone: cleanPhone,
+                nama: r.nama || '-',
+                email: r.email || '-',
+                instansi: r.instansi || 'Perseorangan',
+                trackingId: r.trackingId || '-',
+                waktu: r.waktu || '-',
+                timestamp: r.timestamp || 0,
+                status: statusLabel,
+                isLiveCs: isLiveCs,
+                isPending: isPending,
+                eselon: r.eselon || 'Setjen / PPID',
+                pertanyaan: r.pertanyaan || '-',
+                jawaban: r.jawaban || '-',
+                sumberJawaban: r.sumberJawaban || 'BOT',
+                isClosed: Boolean(r.isClosed)
+            };
+        });
+
+        // Urutkan: yang sedang Live / Pending paling atas, lalu kronologis terbaru
+        sessions.sort((a, b) => {
+            if (a.isLiveCs && !b.isLiveCs) return -1;
+            if (!a.isLiveCs && b.isLiveCs) return 1;
+            if (a.isPending && !b.isPending) return -1;
+            if (!a.isPending && b.isPending) return 1;
+            return (b.timestamp || 0) - (a.timestamp || 0);
+        });
+
+        const summary = {
+            total: sessions.length,
+            liveCsCount: sessions.filter(s => s.isLiveCs).length,
+            pendingCount: sessions.filter(s => s.isPending).length,
+            doneCount: sessions.filter(s => !s.isLiveCs && !s.isPending).length
+        };
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, date: todayDate, summary, data: sessions }));
+    }
+
+    // ==========================================
+    // 6. ENDPOINT LIVE CHAT: TRANSKRIP DIALOG (GET /api/livechat/transcript)
+    // ==========================================
+    if (pathname === '/api/livechat/transcript' && method === 'GET') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan.' }));
+        }
+
+        const targetPhone = (parsedUrl.searchParams.get('phone') || '').replace(/\D/g, '');
+        if (!targetPhone) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Parameter phone wajib diisi.' }));
+        }
+
+        let messages = [];
+        let applicant = null;
+
+        // Ambil riwayat chat multi-turn dari memory jika terhubung
+        if (liveChatDataSource && typeof liveChatDataSource.getUserChatHistory === 'function') {
+            const rawHistory = liveChatDataSource.getUserChatHistory(targetPhone);
+            if (Array.isArray(rawHistory) && rawHistory.length > 0) {
+                messages = rawHistory.map(m => ({
+                    role: m.role === 'user' ? 'user' : 'bot',
+                    text: m.text,
+                    timestamp: m.timestamp ? new Date(m.timestamp).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB' : ''
+                }));
+            }
+        }
+
+        // Cari data profil pemohon di rekap_harian.json
+        try {
+            if (fs.existsSync(REKAP_FILE)) {
+                const rekap = JSON.parse(fs.readFileSync(REKAP_FILE, 'utf8'));
+                const recs = Object.values(rekap.records || {});
+                const found = recs.find(r => (r.cleanPhone || '').toString() === targetPhone);
+                if (found) {
+                    applicant = {
+                        nama: found.nama || '-',
+                        email: found.email || '-',
+                        instansi: found.instansi || 'Perseorangan',
+                        phone: found.phone || targetPhone,
+                        trackingId: found.trackingId || '-',
+                        status: found.status,
+                        eselon: found.eselon,
+                        waktu: found.waktu
+                    };
+
+                    // Jika memory kosong, rekonstruksi dialog dari record rekap
+                    if (messages.length === 0) {
+                        if (found.pertanyaan) {
+                            messages.push({
+                                role: 'user',
+                                text: found.pertanyaan,
+                                timestamp: found.waktu || ''
+                            });
+                        }
+                        if (found.jawaban) {
+                            messages.push({
+                                role: found.sumberJawaban === 'MANUSIA' ? 'officer' : 'bot',
+                                text: found.jawaban,
+                                timestamp: found.waktu || ''
+                            });
+                        }
+                    }
+                }
+            }
+        } catch (e) {}
+
+        if (!applicant) {
+            applicant = {
+                nama: 'Pemohon',
+                email: '-',
+                instansi: 'Perseorangan',
+                phone: targetPhone,
+                trackingId: '-'
+            };
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+            success: true,
+            applicant,
+            messages
+        }));
+    }
+
+    // ==========================================
+    // 7. ENDPOINT GET ALL FAQ (DAFTAR FAQ) - PROTECTED
+    // ==========================================
+    if (pathname === '/api/faq' && method === 'GET') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login terlebih dahulu.' }));
+        }
+
+        const faqList = readFaqFile();
+        const search = (parsedUrl.searchParams.get('q') || '').toLowerCase().trim();
+
+        let filtered = faqList;
+        if (search) {
+            filtered = faqList.filter(item => {
+                const kwStr = Array.isArray(item.keywords) ? item.keywords.join(' ') : (item.keywords || '');
+                const ansStr = item.answer || item.jawaban || '';
+                return kwStr.toLowerCase().includes(search) || ansStr.toLowerCase().includes(search);
+            });
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+            success: true,
+            total: faqList.length,
+            count: filtered.length,
+            data: filtered
+        }));
+    }
+
+    // ==========================================
+    // 8. ENDPOINT TAMBAH FAQ BARU (POST /api/faq) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // ==========================================
+    if (pathname === '/api/faq' && method === 'POST') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
+        }
+
+        try {
+            const body = await parseRequestBody(req, 1024 * 1024);
+            let { keywords, answer, pertanyaan, kategori, eselon } = body;
+
+            if (!keywords || !answer) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Kata Kunci dan Jawaban wajib diisi.' }));
+            }
+
+            let kwArray = Array.isArray(keywords)
+                ? keywords.map(k => k.trim().toLowerCase()).filter(Boolean)
+                : keywords.split(',').map(k => k.trim().toLowerCase()).filter(Boolean);
+
+            if (kwArray.length === 0) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Minimal masukkan 1 kata kunci.' }));
+            }
+
+            const faqList = readFaqFile();
+            const newFaq = {
+                keywords: kwArray,
+                answer: answer.trim()
+            };
+            if (pertanyaan) newFaq.pertanyaan = pertanyaan.trim();
+            if (kategori) newFaq.kategori = kategori.trim();
+            if (eselon) newFaq.eselon = eselon.trim();
+
+            faqList.unshift(newFaq);
+            const ok = writeFaqFileWithBackup(faqList, 'add');
+
+            if (!ok) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Gagal menyimpan ke basis data.' }));
+            }
+
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: true,
+                message: 'FAQ baru berhasil ditambahkan dan langsung aktif di bot!',
+                data: newFaq
+            }));
+        } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 9. ENDPOINT UPDATE FAQ (PUT /api/faq/:index) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // ==========================================
+    if (pathname.startsWith('/api/faq/') && method === 'PUT') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
+        }
+
+        const idxStr = pathname.replace('/api/faq/', '');
+        const targetIdx = parseInt(idxStr, 10);
+
+        try {
+            const body = await parseRequestBody(req, 1024 * 1024);
+            let { keywords, answer, pertanyaan, kategori, eselon } = body;
+
+            const faqList = readFaqFile();
+            if (isNaN(targetIdx) || targetIdx < 0 || targetIdx >= faqList.length) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Data FAQ tidak ditemukan.' }));
+            }
+
+            let kwArray = Array.isArray(keywords)
+                ? keywords.map(k => k.trim().toLowerCase()).filter(Boolean)
+                : (keywords ? keywords.split(',').map(k => k.trim().toLowerCase()).filter(Boolean) : faqList[targetIdx].keywords);
+
+            faqList[targetIdx].keywords = kwArray;
+            if (answer) faqList[targetIdx].answer = answer.trim();
+            if (pertanyaan !== undefined) faqList[targetIdx].pertanyaan = pertanyaan ? pertanyaan.trim() : undefined;
+            if (kategori !== undefined) faqList[targetIdx].kategori = kategori ? kategori.trim() : undefined;
+            if (eselon !== undefined) faqList[targetIdx].eselon = eselon ? eselon.trim() : undefined;
+
+            const ok = writeFaqFileWithBackup(faqList, 'edit');
+            if (!ok) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Gagal memperbarui data FAQ.' }));
+            }
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: true,
+                message: 'Data FAQ berhasil diperbarui!',
+                data: faqList[targetIdx]
+            }));
+        } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 10. ENDPOINT HAPUS FAQ (DELETE /api/faq/:index) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // ==========================================
+    if (pathname.startsWith('/api/faq/') && method === 'DELETE') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
+        }
+
+        const idxStr = pathname.replace('/api/faq/', '');
+        const targetIdx = parseInt(idxStr, 10);
+
+        const faqList = readFaqFile();
+        if (isNaN(targetIdx) || targetIdx < 0 || targetIdx >= faqList.length) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Data FAQ tidak ditemukan.' }));
+        }
+
+        const removed = faqList.splice(targetIdx, 1);
+        const ok = writeFaqFileWithBackup(faqList, 'delete');
+
+        if (!ok) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Gagal menghapus data FAQ.' }));
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+            success: true,
+            message: 'FAQ berhasil dihapus!',
+            removed: removed[0]
+        }));
+    }
+
+    // ==========================================
+    // 11. ENDPOINT UPLOAD / IMPORT EXCEL & JSON (POST /api/faq/upload) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // ==========================================
+    if (pathname === '/api/faq/upload' && method === 'POST') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
+        }
+
+        try {
+            const body = await parseRequestBody(req, 50 * 1024 * 1024);
+            const { fileName, fileBase64, mode = 'append' } = body;
+
+            if (!fileBase64) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'File tidak ditemukan dalam request.' }));
+            }
+
+            const buffer = Buffer.from(fileBase64, 'base64');
+            const isExcel = (fileName && (fileName.endsWith('.xlsx') || fileName.endsWith('.xls'))) || buffer.slice(0, 4).toString('hex') === '504b0304';
+            const isJson = fileName && fileName.endsWith('.json');
+
+            let parsedNewFaq = [];
+
+            if (isExcel) {
+                const workbook = new ExcelJS.Workbook();
+                await workbook.xlsx.load(buffer);
+                const worksheet = workbook.worksheets[0];
+
+                if (!worksheet) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, message: 'Worksheet Excel tidak ditemukan.' }));
+                }
+
+                let headerRowIndex = 1;
+                let kwCol = 2;
+                let ansCol = 4;
+                let qCol = 3;
+                let catCol = 5;
+                let eselonCol = 6;
+
+                worksheet.eachRow((row, rowNumber) => {
+                    const rowValues = row.values;
+                    if (Array.isArray(rowValues)) {
+                        rowValues.forEach((val, colIdx) => {
+                            const str = (val || '').toString().toLowerCase();
+                            if (str.includes('kunci') || str.includes('keyword')) {
+                                headerRowIndex = rowNumber;
+                                kwCol = colIdx;
+                            }
+                            if (str.includes('jawab') || str.includes('answer')) {
+                                ansCol = colIdx;
+                            }
+                            if (str.includes('tanya') || str.includes('topik') || str.includes('pertanyaan')) {
+                                qCol = colIdx;
+                            }
+                            if (str.includes('kategori')) {
+                                catCol = colIdx;
+                            }
+                            if (str.includes('eselon')) {
+                                eselonCol = colIdx;
+                            }
+                        });
+                    }
+                });
+
+                worksheet.eachRow((row, rowNumber) => {
+                    if (rowNumber <= headerRowIndex) return;
+
+                    const kwRaw = row.getCell(kwCol).value;
+                    const ansRaw = row.getCell(ansCol).value;
+                    const qRaw = row.getCell(qCol).value;
+                    const catRaw = row.getCell(catCol).value;
+                    const eselonRaw = row.getCell(eselonCol).value;
+
+                    if (!kwRaw || !ansRaw) return;
+
+                    const kwText = typeof kwRaw === 'object' && kwRaw.text ? kwRaw.text : kwRaw.toString();
+                    const ansText = typeof ansRaw === 'object' && ansRaw.text ? ansRaw.text : ansRaw.toString();
+
+                    const kwArray = kwText.split(/[,;\n]/).map(k => k.trim().toLowerCase()).filter(Boolean);
+                    if (kwArray.length === 0 || !ansText.trim()) return;
+
+                    const item = {
+                        keywords: kwArray,
+                        answer: ansText.trim()
+                    };
+                    if (qRaw) item.pertanyaan = qRaw.toString().trim();
+                    if (catRaw) item.kategori = catRaw.toString().trim();
+                    if (eselonRaw) item.eselon = eselonRaw.toString().trim();
+
+                    parsedNewFaq.push(item);
+                });
+            } else if (isJson) {
+                const jsonText = buffer.toString('utf8');
+                const rawParsed = JSON.parse(jsonText);
+                if (Array.isArray(rawParsed)) {
+                    parsedNewFaq = rawParsed.filter(item => item && (item.keywords || item.kata_kunci) && (item.answer || item.jawaban));
+                } else if (rawParsed && Array.isArray(rawParsed.data)) {
+                    parsedNewFaq = rawParsed.data.filter(item => item && (item.keywords || item.kata_kunci) && (item.answer || item.jawaban));
+                }
+            } else {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Format file tidak didukung. Harap unggah file .xlsx atau .json.' }));
+            }
+
+            if (parsedNewFaq.length === 0) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Tidak ada baris data valid yang dapat dibaca dari file tersebut.' }));
+            }
+
+            const currentFaq = readFaqFile();
+            let finalFaq = mode === 'replace' ? parsedNewFaq : [...parsedNewFaq, ...currentFaq];
+
+            const ok = writeFaqFileWithBackup(finalFaq, 'import_upload');
+            if (!ok) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Gagal menyimpan hasil impor ke basis data.' }));
+            }
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: true,
+                message: `Berhasil mengimpor ${parsedNewFaq.length} data FAQ baru! Total FAQ aktif sekarang: ${finalFaq.length}`,
+                importedCount: parsedNewFaq.length,
+                totalCount: finalFaq.length
+            }));
+        } catch (err) {
+            console.error('[DASHBOARD] Error upload:', err);
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Gagal memproses file upload: ' + err.message }));
+        }
+    }
+
+    // ==========================================
+    // 12. ENDPOINT DOWNLOAD EXCEL LENGKAP (GET /api/faq/export-excel) - PROTECTED
+    // ==========================================
+    if (pathname === '/api/faq/export-excel' && method === 'GET') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        try {
+            const faqList = readFaqFile();
+            const workbook = await generateFaqExcelWorkbook(faqList);
+            const dateStr = new Date().toISOString().split('T')[0];
+            const filename = `Database_FAQ_PPID_KKP_${dateStr}.xlsx`;
+
+            res.writeHead(200, {
+                'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                'Content-Disposition': `attachment; filename="${filename}"`
+            });
+            await workbook.xlsx.write(res);
+            return res.end();
+        } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 13. ENDPOINT DOWNLOAD TEMPLATE EXCEL (GET /api/faq/template-excel)
+    // ==========================================
+    if (pathname === '/api/faq/template-excel' && method === 'GET') {
+        try {
+            const workbook = await generateFaqTemplateWorkbook();
+            const filename = `Template_Upload_FAQ_PPID_KKP.xlsx`;
+
+            res.writeHead(200, {
+                'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                'Content-Disposition': `attachment; filename="${filename}"`
+            });
+            await workbook.xlsx.write(res);
+            return res.end();
+        } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 14. ENDPOINT BACKUP JSON (GET /api/faq/backup-json) - PROTECTED
+    // ==========================================
+    if (pathname === '/api/faq/backup-json' && method === 'GET') {
+        const user = getAuthenticatedUser(req);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        try {
+            const faqList = readFaqFile();
+            const dateStr = new Date().toISOString().split('T')[0];
+            const filename = `faq_backup_PPID_KKP_${dateStr}.json`;
+
+            res.writeHead(200, {
+                'Content-Type': 'application/json',
+                'Content-Disposition': `attachment; filename="${filename}"`
+            });
+            return res.end(JSON.stringify(faqList, null, 2));
+        } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 15. HALAMAN UTAMA DASHBOARD WEB (GET / atau /dashboard)
+    // ==========================================
+    if (pathname === '/' || pathname === '/dashboard' || pathname === '/index.html') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(getDashboardHtml());
+    }
+
+    // 404 Not Found
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'Endpoint tidak ditemukan' }));
+}
+
+/**
+ * ====================================================================
+ * SINGLE-PAGE WEB INTERFACE (HTML, CSS & VANILLA JAVASCRIPT)
+ * Mendukung Login Pusdatin & Pemantauan Live Chat Eselon
+ * ====================================================================
+ */
+function getDashboardHtml() {
+    return `<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Portal Admin & Monitoring PPID KKP</title>
+    <link rel="icon" href="https://kkp.go.id/favicon.ico" type="image/x-icon">
+    <style>
+        :root {
+            --navy-dark: #0A2540;
+            --navy-light: #163B60;
+            --blue-kkp: #005082;
+            --blue-accent: #0284C7;
+            --teal: #0D9488;
+            --emerald: #10B981;
+            --amber: #F59E0B;
+            --red: #E11D48;
+            --slate-50: #F8FAFC;
+            --slate-100: #F1F5F9;
+            --slate-200: #E2E8F0;
+            --slate-300: #CBD5E1;
+            --slate-600: #475569;
+            --slate-700: #334155;
+            --slate-800: #1E293B;
+            --slate-900: #0F172A;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+        }
+
+        body {
+            background-color: var(--slate-50);
+            color: var(--slate-900);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* ================= LOGIN VIEW STYLES ================= */
+        #loginView {
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: radial-gradient(circle at top right, var(--navy-light) 0%, var(--navy-dark) 100%);
+            padding: 1.5rem;
+        }
+
+        .login-card {
+            background: white;
+            border-radius: 18px;
+            box-shadow: 0 20px 40px rgba(0,0,0,0.3);
+            width: 100%;
+            max-width: 440px;
+            overflow: hidden;
+            animation: fadeIn 0.4s ease;
+        }
+
+        .login-header {
+            background: linear-gradient(135deg, var(--navy-dark) 0%, var(--blue-kkp) 100%);
+            color: white;
+            padding: 2.2rem 2rem;
+            text-align: center;
+        }
+
+        .login-icon {
+            font-size: 3rem;
+            margin-bottom: 0.6rem;
+        }
+
+        .login-header h2 {
+            font-size: 1.35rem;
+            font-weight: 700;
+            letter-spacing: -0.3px;
+        }
+
+        .login-header p {
+            font-size: 0.85rem;
+            color: rgba(255,255,255,0.85);
+            margin-top: 0.25rem;
+        }
+
+        .login-body {
+            padding: 2rem;
+        }
+
+        .form-group {
+            margin-bottom: 1.25rem;
+        }
+
+        .form-group label {
+            display: block;
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: var(--slate-700);
+            margin-bottom: 0.45rem;
+        }
+
+        .form-control {
+            width: 100%;
+            padding: 0.75rem 1rem;
+            border: 1px solid var(--slate-300);
+            border-radius: 10px;
+            font-size: 0.95rem;
+            outline: none;
+            transition: all 0.2s;
+        }
+
+        .form-control:focus {
+            border-color: var(--blue-accent);
+            box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.15);
+        }
+
+        .login-btn {
+            width: 100%;
+            padding: 0.85rem;
+            background: var(--navy-dark);
+            color: white;
+            border: none;
+            border-radius: 10px;
+            font-size: 1rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.2s;
+            margin-top: 0.5rem;
+        }
+
+        .login-btn:hover {
+            background: var(--blue-kkp);
+            transform: translateY(-1px);
+        }
+
+        .login-error {
+            background: #FEE2E2;
+            color: #991B1B;
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            font-size: 0.88rem;
+            margin-bottom: 1.2rem;
+            display: none;
+            border-left: 4px solid var(--red);
+        }
+
+        .login-hint {
+            margin-top: 1.5rem;
+            padding-top: 1.2rem;
+            border-top: 1px solid var(--slate-200);
+            font-size: 0.78rem;
+            color: var(--slate-600);
+            line-height: 1.5;
+        }
+
+        .login-hint code {
+            background: var(--slate-100);
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            color: var(--navy-dark);
+            font-weight: 600;
+        }
+
+        /* ================= DASHBOARD VIEW STYLES ================= */
+        #dashboardView {
+            display: none;
+            flex-direction: column;
+            min-height: 100vh;
+        }
+
+        header {
+            background: linear-gradient(135deg, var(--navy-dark) 0%, var(--blue-kkp) 100%);
+            color: white;
+            padding: 1.1rem 2rem;
+            box-shadow: 0 4px 12px rgba(10, 37, 64, 0.15);
+        }
+
+        .header-content {
+            max-width: 1350px;
+            margin: 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1.5rem;
+        }
+
+        .brand-title {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+        }
+
+        .brand-icon {
+            font-size: 2.2rem;
+            background: rgba(255, 255, 255, 0.1);
+            padding: 0.4rem 0.6rem;
+            border-radius: 12px;
+        }
+
+        .brand-title h1 {
+            font-size: 1.35rem;
+            font-weight: 700;
+            letter-spacing: -0.3px;
+        }
+
+        .brand-title p {
+            font-size: 0.82rem;
+            color: rgba(255, 255, 255, 0.8);
+        }
+
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+        }
+
+        .user-pill {
+            background: rgba(255, 255, 255, 0.12);
+            padding: 0.45rem 0.9rem;
+            border-radius: 20px;
+            font-size: 0.85rem;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            color: white;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+
+        .btn-logout {
+            background: rgba(225, 29, 72, 0.2);
+            color: #FECDD3;
+            border: 1px solid rgba(225, 29, 72, 0.4);
+            padding: 0.45rem 0.9rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            cursor: pointer;
+            font-weight: 600;
+            transition: all 0.2s;
+        }
+
+        .btn-logout:hover {
+            background: var(--red);
+            color: white;
+        }
+
+        /* NAVIGATION TABS */
+        .nav-container {
+            background: white;
+            border-bottom: 1px solid var(--slate-200);
+            box-shadow: 0 1px 3px rgba(0,0,0,0.02);
+        }
+
+        .nav-inner {
+            max-width: 1350px;
+            margin: 0 auto;
+            display: flex;
+            gap: 0.5rem;
+            padding: 0 1.5rem;
+        }
+
+        .nav-tab-btn {
+            padding: 0.9rem 1.25rem;
+            background: none;
+            border: none;
+            font-size: 0.92rem;
+            font-weight: 600;
+            color: var(--slate-600);
+            cursor: pointer;
+            border-bottom: 3px solid transparent;
+            display: flex;
+            align-items: center;
+            gap: 0.6rem;
+            transition: all 0.2s;
+        }
+
+        .nav-tab-btn:hover {
+            color: var(--blue-kkp);
+        }
+
+        .nav-tab-btn.active {
+            color: var(--blue-kkp);
+            border-bottom-color: var(--blue-accent);
+            background: var(--slate-50);
+        }
+
+        .tab-badge {
+            background: var(--amber);
+            color: white;
+            font-size: 0.75rem;
+            padding: 0.15rem 0.5rem;
+            border-radius: 12px;
+            font-weight: 700;
+        }
+
+        .tab-badge.green {
+            background: var(--emerald);
+        }
+
+        /* MAIN CONTENT */
+        main {
+            max-width: 1350px;
+            margin: 1.5rem auto;
+            padding: 0 1.5rem;
+            flex: 1;
+            width: 100%;
+        }
+
+        .tab-content {
+            display: none;
+        }
+
+        .tab-content.active {
+            display: block;
+            animation: fadeIn 0.3s ease;
+        }
+
+        /* METRIC CARDS */
+        .metrics-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+            gap: 1.2rem;
+            margin-bottom: 1.5rem;
+        }
+
+        .metric-card {
+            background: white;
+            padding: 1.25rem 1.4rem;
+            border-radius: 14px;
+            border: 1px solid var(--slate-200);
+            box-shadow: 0 2px 4px rgba(0,0,0,0.03);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .metric-info h3 {
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            font-weight: 700;
+            color: var(--slate-600);
+            letter-spacing: 0.5px;
+        }
+
+        .metric-info .value {
+            font-size: 1.85rem;
+            font-weight: 800;
+            color: var(--navy-dark);
+            margin-top: 0.35rem;
+        }
+
+        .metric-icon {
+            font-size: 2rem;
+            padding: 0.65rem;
+            border-radius: 12px;
+            background: var(--slate-100);
+        }
+
+        /* ACTION BAR & CONTROLS */
+        .action-bar {
+            background: white;
+            padding: 1.1rem 1.4rem;
+            border-radius: 14px;
+            border: 1px solid var(--slate-200);
+            box-shadow: 0 2px 4px rgba(0,0,0,0.03);
+            margin-bottom: 1.25rem;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+        }
+
+        .search-box {
+            position: relative;
+            flex: 1;
+            min-width: 280px;
+        }
+
+        .search-box input {
+            width: 100%;
+            padding: 0.65rem 1rem 0.65rem 2.4rem;
+            border: 1px solid var(--slate-300);
+            border-radius: 10px;
+            font-size: 0.92rem;
+            outline: none;
+            transition: all 0.2s;
+        }
+
+        .search-box input:focus {
+            border-color: var(--blue-accent);
+            box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.15);
+        }
+
+        .search-box span {
+            position: absolute;
+            left: 0.85rem;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--slate-600);
+            font-size: 1rem;
+        }
+
+        .action-buttons {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
+            flex-wrap: wrap;
+        }
+
+        button {
+            cursor: pointer;
+            border: none;
+            outline: none;
+            font-size: 0.88rem;
+            font-weight: 600;
+            padding: 0.65rem 1.15rem;
+            border-radius: 10px;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.5rem;
+            transition: all 0.2s;
+        }
+
+        .btn-primary { background: var(--navy-dark); color: white; }
+        .btn-primary:hover { background: var(--blue-kkp); transform: translateY(-1px); }
+
+        .btn-upload { background: var(--teal); color: white; }
+        .btn-upload:hover { background: #0f766e; }
+
+        .btn-export { background: var(--emerald); color: white; }
+        .btn-export:hover { background: #059669; }
+
+        .btn-secondary { background: var(--slate-100); color: var(--slate-700); border: 1px solid var(--slate-300); }
+        .btn-secondary:hover { background: var(--slate-200); }
+
+        /* LIVE STREAM PULSE INDICATOR */
+        .pulse-indicator {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            background: var(--emerald);
+            border-radius: 50%;
+            box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+            animation: pulse 1.6s infinite;
+        }
+
+        @keyframes pulse {
+            0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
+            70% { transform: scale(1.1); box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }
+            100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+        }
+
+        /* LIVE CHAT SESSIONS GRID */
+        .sessions-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+            gap: 1.2rem;
+            margin-top: 1rem;
+        }
+
+        .session-card {
+            background: white;
+            border-radius: 14px;
+            border: 1px solid var(--slate-200);
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+            padding: 1.25rem;
+            transition: all 0.2s;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+
+        .session-card:hover {
+            box-shadow: 0 8px 16px rgba(0,0,0,0.06);
+            transform: translateY(-2px);
+            border-color: var(--blue-accent);
+        }
+
+        .session-card.live-cs {
+            border-left: 5px solid var(--emerald);
+            background: #F0FDF4;
+        }
+
+        .session-card.pending {
+            border-left: 5px solid var(--amber);
+            background: #FFFBEB;
+        }
+
+        .session-card.closed {
+            border-left: 5px solid var(--slate-300);
+            opacity: 0.92;
+        }
+
+        .session-header {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 0.75rem;
+            margin-bottom: 0.75rem;
+        }
+
+        .session-user-name {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: var(--navy-dark);
+        }
+
+        .session-org {
+            font-size: 0.8rem;
+            color: var(--slate-600);
+            margin-top: 2px;
+        }
+
+        .status-badge {
+            font-size: 0.75rem;
+            font-weight: 700;
+            padding: 0.25rem 0.65rem;
+            border-radius: 20px;
+            white-space: nowrap;
+        }
+
+        .status-badge.live-cs { background: #DCFCE7; color: #166534; }
+        .status-badge.pending { background: #FEF3C7; color: #92400E; }
+        .status-badge.ai { background: #E0F2FE; color: #075985; }
+        .status-badge.done { background: #F1F5F9; color: #475569; }
+
+        .session-body {
+            font-size: 0.88rem;
+            color: var(--slate-700);
+            line-height: 1.45;
+            margin-bottom: 1rem;
+            background: rgba(255,255,255,0.7);
+            padding: 0.65rem 0.85rem;
+            border-radius: 8px;
+            border: 1px solid rgba(0,0,0,0.04);
+        }
+
+        .session-body strong {
+            color: var(--slate-900);
+        }
+
+        .session-meta {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 0.78rem;
+            color: var(--slate-600);
+            border-top: 1px solid rgba(0,0,0,0.06);
+            padding-top: 0.75rem;
+        }
+
+        /* DATA TABLE (FAQ & REKAP) */
+        .table-card {
+            background: white;
+            border-radius: 14px;
+            border: 1px solid var(--slate-200);
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+            overflow: hidden;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            text-align: left;
+        }
+
+        thead th {
+            background: var(--navy-dark);
+            color: white;
+            padding: 0.9rem 1.1rem;
+            font-size: 0.86rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        tbody tr {
+            border-bottom: 1px solid var(--slate-200);
+            transition: background 0.15s;
+        }
+
+        tbody tr:hover {
+            background: var(--slate-50);
+        }
+
+        tbody td {
+            padding: 0.9rem 1.1rem;
+            font-size: 0.9rem;
+            vertical-align: top;
+        }
+
+        .keyword-tag {
+            display: inline-block;
+            background: #E0F2FE;
+            color: #0369A1;
+            padding: 0.2rem 0.5rem;
+            border-radius: 6px;
+            font-size: 0.78rem;
+            margin: 2px 3px 2px 0;
+            font-weight: 600;
+        }
+
+        .eselon-pill {
+            display: inline-block;
+            background: var(--slate-100);
+            color: var(--slate-800);
+            padding: 0.2rem 0.55rem;
+            border-radius: 6px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            border: 1px solid var(--slate-200);
+        }
+
+        /* MODAL DIALOGS */
+        .modal-overlay {
+            position: fixed;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(15, 23, 42, 0.65);
+            backdrop-filter: blur(4px);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+            padding: 1rem;
+        }
+
+        .modal-card {
+            background: white;
+            border-radius: 16px;
+            width: 100%;
+            max-width: 650px;
+            box-shadow: 0 20px 25px -5px rgba(0,0,0,0.2);
+            overflow: hidden;
+            animation: modalPop 0.25s ease;
+            max-height: 90vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .modal-header {
+            background: var(--navy-dark);
+            color: white;
+            padding: 1.25rem 1.5rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .modal-header h3 {
+            font-size: 1.15rem;
+            font-weight: 700;
+        }
+
+        .btn-close {
+            background: none;
+            color: white;
+            font-size: 1.3rem;
+            padding: 0.2rem;
+            line-height: 1;
+        }
+
+        .modal-body {
+            padding: 1.5rem;
+            overflow-y: auto;
+            flex: 1;
+        }
+
+        .modal-footer {
+            padding: 1rem 1.5rem;
+            border-top: 1px solid var(--slate-200);
+            display: flex;
+            justify-content: flex-end;
+            gap: 0.75rem;
+            background: var(--slate-50);
+        }
+
+        /* CHAT BUBBLES STREAM IN TRANSCRIPT */
+        .chat-container {
+            display: flex;
+            flex-direction: column;
+            gap: 0.9rem;
+            padding: 0.5rem 0;
+        }
+
+        .chat-bubble {
+            max-width: 82%;
+            padding: 0.75rem 1rem;
+            border-radius: 14px;
+            font-size: 0.9rem;
+            line-height: 1.45;
+            position: relative;
+        }
+
+        .chat-bubble.user {
+            align-self: flex-start;
+            background: #DCF8C6; /* WA Green */
+            color: #111827;
+            border-bottom-left-radius: 2px;
+        }
+
+        .chat-bubble.bot {
+            align-self: flex-end;
+            background: #E0F2FE;
+            color: #0C4A6E;
+            border-bottom-right-radius: 2px;
+        }
+
+        .chat-bubble.officer {
+            align-self: flex-end;
+            background: #FEF3C7;
+            color: #78350F;
+            border: 1px solid #FDE68A;
+            border-bottom-right-radius: 2px;
+        }
+
+        .chat-sender {
+            font-size: 0.75rem;
+            font-weight: 700;
+            margin-bottom: 0.25rem;
+            display: flex;
+            align-items: center;
+            gap: 0.35rem;
+        }
+
+        .chat-time {
+            font-size: 0.72rem;
+            color: rgba(0,0,0,0.45);
+            text-align: right;
+            margin-top: 0.3rem;
+        }
+
+        /* TOAST ALERT */
+        .toast {
+            position: fixed;
+            bottom: 2rem;
+            right: 2rem;
+            background: var(--slate-900);
+            color: white;
+            padding: 0.85rem 1.4rem;
+            border-radius: 12px;
+            font-size: 0.92rem;
+            font-weight: 600;
+            box-shadow: 0 10px 15px -3px rgba(0,0,0,0.3);
+            display: none;
+            align-items: center;
+            gap: 0.6rem;
+            z-index: 2000;
+            animation: slideUp 0.3s ease;
+        }
+
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes slideUp { from { transform: translateY(20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+        @keyframes modalPop { from { transform: scale(0.95); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+
+        @media (max-width: 768px) {
+            header, main { padding: 1rem; }
+            .action-bar { flex-direction: column; align-items: stretch; }
+            .sessions-grid { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+
+    <!-- ================= 1. VIEW LOGIN PUSDATIN KKP ================= -->
+    <div id="loginView">
+        <div class="login-card">
+            <div class="login-header">
+                <div class="login-icon">🌊</div>
+                <h2>PORTAL ADMIN PPID KKP</h2>
+                <p>Kementerian Kelautan dan Perikanan Republik Indonesia</p>
+            </div>
+            <div class="login-body">
+                <div id="loginErrorAlert" class="login-error"></div>
+                <form id="loginForm" onsubmit="handleLogin(event)">
+                    <div class="form-group">
+                        <label for="loginUsername">Nama Pengguna (Username)</label>
+                        <input type="text" id="loginUsername" class="form-control" placeholder="Contoh: admin_ppid atau pimpinan_kkp" required autocomplete="username">
+                    </div>
+                    <div class="form-group">
+                        <label for="loginPassword">Kata Sandi (Password)</label>
+                        <input type="password" id="loginPassword" class="form-control" placeholder="Masukkan password Anda" required autocomplete="current-password">
+                    </div>
+                    <button type="submit" class="login-btn" id="loginSubmitBtn">
+                        🔐 Masuk ke Sistem
+                    </button>
+                </form>
+
+                <div class="login-hint">
+                    <strong>Informasi Akses Dinas PPID & Pusdatin:</strong><br>
+                    • Administrator: <code>admin_ppid</code> / <code>PpidKKP2026!</code><br>
+                    • Pimpinan Eselon: <code>pimpinan_kkp</code> / <code>BahariMaju2026!</code><br>
+                    • Tim Pusdatin: <code>pusdatin_kkp</code> / <code>PusdatinSecure2026!</code>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= 2. VIEW DASHBOARD UTAMA ================= -->
+    <div id="dashboardView">
+        <!-- HEADER -->
+        <header>
+            <div class="header-content">
+                <div class="brand-title">
+                    <div class="brand-icon">🌊</div>
+                    <div>
+                        <h1>PORTAL ADMIN & MONITORING PPID KKP</h1>
+                        <p>Kementerian Kelautan dan Perikanan Republik Indonesia</p>
+                    </div>
+                </div>
+                <div class="header-right">
+                    <div class="user-pill">
+                        <span>👤</span>
+                        <span id="headerUserDisplayName">Administrator</span>
+                        <span id="headerUserRoleBadge" style="font-size:0.75rem; background:rgba(255,255,255,0.2); padding:1px 6px; border-radius:10px;">Admin</span>
+                    </div>
+                    <button class="btn-logout" onclick="handleLogout()">🚪 Keluar</button>
+                </div>
+            </div>
+        </header>
+
+        <!-- NAVIGATION TABS -->
+        <div class="nav-container">
+            <div class="nav-inner">
+                <button class="nav-tab-btn active" id="tabBtnFaq" onclick="switchTab('faqTab')">
+                    📑 Knowledge Base FAQ
+                </button>
+                <button class="nav-tab-btn" id="tabBtnLive" onclick="switchTab('liveTab')">
+                    💬 Pantau Live Chat (Eselon)
+                    <span class="tab-badge" id="badgeLiveCount">0</span>
+                </button>
+                <button class="nav-tab-btn" id="tabBtnRekap" onclick="switchTab('rekapTab')">
+                    📊 Rekapitulasi Harian
+                </button>
+                <button class="nav-tab-btn" id="tabBtnSecurity" onclick="switchTab('securityTab')">
+                    🔒 Keamanan & Sesi (Pusdatin)
+                </button>
+            </div>
+        </div>
+
+        <main>
+            <!-- ================= TAB 1: FAQ KNOWLEDGE BASE ================= -->
+            <div id="faqTab" class="tab-content active">
+                <div class="metrics-grid">
+                    <div class="metric-card">
+                        <div class="metric-info">
+                            <h3>Total FAQ Terdaftar</h3>
+                            <div class="value" id="totalFaqCount">0</div>
+                        </div>
+                        <div class="metric-icon">📚</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-info">
+                            <h3>Sinkronisasi WhatsApp</h3>
+                            <div class="value" style="color:var(--emerald); font-size:1.45rem;">LIVE READY</div>
+                        </div>
+                        <div class="metric-icon">🟢</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-info">
+                            <h3>Total Interaksi Hari Ini</h3>
+                            <div class="value" id="todayChatCount">0</div>
+                        </div>
+                        <div class="metric-icon">💬</div>
+                    </div>
+                </div>
+
+                <div class="action-bar">
+                    <div class="search-box">
+                        <span>🔍</span>
+                        <input type="text" id="searchInput" placeholder="Cari pertanyaan, kata kunci, atau regulasi..." oninput="filterFaq()">
+                    </div>
+                    <div class="action-buttons">
+                        <select id="eselonFilter" class="form-control" style="width: auto; padding: 0.65rem 0.9rem;" onchange="filterFaq()">
+                            <option value="">Semua Unit Eselon I</option>
+                            <option value="Setjen">Sekretariat Jenderal</option>
+                            <option value="DJPT">Ditjen Perikanan Tangkap</option>
+                            <option value="DJPB">Ditjen Perikanan Budidaya</option>
+                            <option value="PSDKP">Ditjen PSDKP (Pengawasan)</option>
+                            <option value="PKRL">Ditjen PKRL (Ruang Laut)</option>
+                            <option value="PDSPKP">Ditjen PDSPKP (Penguatan Daya Saing)</option>
+                            <option value="BPPSDM">BPPSDM KP (Pendidikan & Riset)</option>
+                        </select>
+                        <button class="btn-primary" onclick="openAddModal()">➕ Tambah FAQ</button>
+                        <button class="btn-upload" onclick="openUploadModal()">📤 Import File</button>
+                        <button class="btn-export" onclick="exportExcel()">📥 Download Excel</button>
+                    </div>
+                </div>
+
+                <div class="table-card">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th style="width: 50px;">No</th>
+                                <th style="width: 250px;">Kata Kunci (Koma)</th>
+                                <th style="width: 240px;">Topik / Pertanyaan</th>
+                                <th>Jawaban Resmi Bot</th>
+                                <th style="width: 150px;">Unit Eselon I</th>
+                                <th style="width: 120px; text-align: center;">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="faqTableBody">
+                            <tr>
+                                <td colspan="6" style="text-align:center; padding: 2rem;">Memuat data knowledge base...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- ================= TAB 2: LIVE CHAT MONITOR (ESELON) ================= -->
+            <div id="liveTab" class="tab-content">
+                <div class="metrics-grid">
+                    <div class="metric-card">
+                        <div class="metric-info">
+                            <h3>Total Sesi Hari Ini</h3>
+                            <div class="value" id="metricLiveTotal">0</div>
+                        </div>
+                        <div class="metric-icon">👥</div>
+                    </div>
+                    <div class="metric-card" style="border-left: 5px solid var(--emerald);">
+                        <div class="metric-info">
+                            <h3>Live Chat Petugas</h3>
+                            <div class="value" style="color:var(--emerald);" id="metricLiveActive">0</div>
+                        </div>
+                        <div class="metric-icon">👨‍💻</div>
+                    </div>
+                    <div class="metric-card" style="border-left: 5px solid var(--amber);">
+                        <div class="metric-info">
+                            <h3>Menunggu Respon</h3>
+                            <div class="value" style="color:var(--amber);" id="metricLivePending">0</div>
+                        </div>
+                        <div class="metric-icon">⏳</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-info">
+                            <h3>Selesai / Otomatis AI</h3>
+                            <div class="value" id="metricLiveDone">0</div>
+                        </div>
+                        <div class="metric-icon">✅</div>
+                    </div>
+                </div>
+
+                <div class="action-bar">
+                    <div class="search-box">
+                        <span>🔍</span>
+                        <input type="text" id="liveSearchInput" placeholder="Cari nama pemohon, instansi, No HP, atau ID Tracking..." oninput="renderLiveSessions()">
+                    </div>
+                    <div class="action-buttons">
+                        <select id="liveStatusFilter" class="form-control" style="width:auto; padding:0.65rem 0.9rem;" onchange="renderLiveSessions()">
+                            <option value="">Semua Status Sesi</option>
+                            <option value="Live Chat Petugas">🟢 Sedang Terhubung Petugas</option>
+                            <option value="Menunggu Petugas">🟡 Menunggu Petugas (Pending)</option>
+                            <option value="Asisten AI">🔵 Asisten AI</option>
+                            <option value="Selesai">⚪ Selesai</option>
+                        </select>
+                        <div style="display:flex; align-items:center; gap:0.5rem; background:var(--slate-100); padding:0.4rem 0.8rem; border-radius:10px; font-size:0.85rem; font-weight:600;">
+                            <span class="pulse-indicator"></span>
+                            <label style="cursor:pointer; display:flex; align-items:center; gap:0.35rem;">
+                                <input type="checkbox" id="autoRefreshLiveCheckbox" checked onchange="toggleAutoRefresh(this.checked)"> Auto-Refresh (4s)
+                            </label>
+                        </div>
+                        <button class="btn-secondary" onclick="loadLiveSessions(true)">🔄 Segarkan</button>
+                    </div>
+                </div>
+
+                <div id="liveSessionsContainer" class="sessions-grid">
+                    <!-- Session Cards rendered by JavaScript -->
+                </div>
+            </div>
+
+            <!-- ================= TAB 3: REKAPITULASI HARIAN ================= -->
+            <div id="rekapTab" class="tab-content">
+                <div class="table-card" style="padding: 1.5rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1.5rem;">
+                        <div>
+                            <h2 style="font-size:1.25rem; color:var(--navy-dark); font-weight:700;">Rekapitulasi Permohonan Informasi & Pengaduan</h2>
+                            <p style="font-size:0.85rem; color:var(--slate-600); margin-top:2px;">Format resmi 13 kolom register dinas KKP terintegrasi file Excel</p>
+                        </div>
+                        <button class="btn-export" onclick="window.location.href='/api/faq/export-excel'">📥 Unduh Berkas Excel (.xlsx)</button>
+                    </div>
+
+                    <div style="background:var(--slate-50); border:1px solid var(--slate-200); border-radius:12px; padding:1.25rem; line-height:1.6;">
+                        <h4 style="font-size:0.95rem; font-weight:700; color:var(--navy-dark); margin-bottom:0.5rem;">ℹ️ Informasi Format Register Dinas:</h4>
+                        <p style="font-size:0.88rem; color:var(--slate-700);">
+                            Sesuai standar operasional PPID KKP, file rekap harian secara otomatis diekspor setiap sore (pukul 16.00 WIB) ke folder <code>rekap_export/</code> dengan 13 kolom resmi:
+                            <br>
+                            <em>1. No | 2. ID Tracking | 3. Jenis Pengaduan | 4. Sumber Pengaduan | 5. Tanggal Diterima | 6. Kategori Pengaduan | 7. Uraian | 8. Data Pelapor | 9. Penanganan Verifikator | 10. Penanganan Penelaah | 11. Tindaklanjut Uraian | 12. Status | 13. Catatan</em>
+                        </p>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ================= TAB 4: KEAMANAN & SESI (PUSDATIN) ================= -->
+            <div id="securityTab" class="tab-content">
+                <div class="table-card" style="padding: 1.5rem;">
+                    <h2 style="font-size:1.25rem; color:var(--navy-dark); font-weight:700; margin-bottom:0.5rem;">Pusat Keamanan & Audit Sesi Pusdatin KKP</h2>
+                    <p style="font-size:0.85rem; color:var(--slate-600); margin-bottom:1.5rem;">Informasi autentikasi, enkripsi token, dan alamat jaringan lokal dinas</p>
+
+                    <div class="metrics-grid">
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3>Status Enkripsi Sesi</h3>
+                                <div class="value" style="font-size:1.2rem; color:var(--emerald);">AKTIF (SHA-256)</div>
+                            </div>
+                            <div class="metric-icon">🛡️</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3>Masa Berlaku Sesi</h3>
+                                <div class="value" style="font-size:1.2rem; color:var(--blue-kkp);">12 JAM DOKUMEN</div>
+                            </div>
+                            <div class="metric-icon">⏱️</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3>Port Layanan Web</h3>
+                                <div class="value" style="font-size:1.2rem;">PORT 3000</div>
+                            </div>
+                            <div class="metric-icon">🌐</div>
+                        </div>
+                    </div>
+
+                    <div style="background:var(--slate-50); border:1px solid var(--slate-200); border-radius:12px; padding:1.25rem; margin-top:1rem;">
+                        <h4 style="font-size:0.95rem; font-weight:700; color:var(--navy-dark); margin-bottom:0.5rem;">🌐 Alamat Akses Antar-Divisi dalam Gedung KKP (LAN / Wi-Fi Dinas):</h4>
+                        <div id="lanIpListContainer" style="font-size:0.9rem; color:var(--slate-700); line-height:1.8;">
+                            Memuat daftar IP...
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- ================= MODAL TAMBAH / EDIT FAQ ================= -->
+    <div id="faqModal" class="modal-overlay">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="modalTitle">Tambah FAQ Baru</h3>
+                <button class="btn-close" onclick="closeFaqModal()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="editIndex" value="-1">
+                <div class="form-group">
+                    <label>Kata Kunci / Keywords (Pisahkan dengan koma) <span style="color:var(--red);">*</span></label>
+                    <input type="text" id="modalKeywords" class="form-control" placeholder="contoh: beasiswa kkp, kuliah kkp, pentaru">
+                </div>
+                <div class="form-group">
+                    <label>Topik / Pertanyaan Singkat</label>
+                    <input type="text" id="modalPertanyaan" class="form-control" placeholder="contoh: Pendaftaran Beasiswa Taruna KKP">
+                </div>
+                <div class="form-group">
+                    <label>Unit Eselon I Pembina</label>
+                    <select id="modalEselon" class="form-control">
+                        <option value="Setjen / PPID">Setjen / PPID</option>
+                        <option value="DJPB">Ditjen Perikanan Budidaya (DJPB)</option>
+                        <option value="DJPT">Ditjen Perikanan Tangkap (DJPT)</option>
+                        <option value="PSDKP">Ditjen Pengawasan (PSDKP)</option>
+                        <option value="PKRL">Ditjen Ruang Laut (PKRL)</option>
+                        <option value="PDSPKP">Ditjen Penguatan Daya Saing (PDSPKP)</option>
+                        <option value="BPPSDM">BPPSDM KP (Pendidikan & Pelatihan)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Jawaban Resmi Bot WhatsApp <span style="color:var(--red);">*</span></label>
+                    <textarea id="modalAnswer" class="form-control" rows="5" placeholder="Tuliskan jawaban resmi bot di sini... (Mendukung format *tebal* dan _miring_)"></textarea>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn-secondary" onclick="closeFaqModal()">Batal</button>
+                <button class="btn-primary" onclick="saveFaq()">💾 Simpan Data</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= MODAL UPLOAD FILE EXCEL / JSON ================= -->
+    <div id="uploadModal" class="modal-overlay">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3>Import Database FAQ (Excel / JSON)</h3>
+                <button class="btn-close" onclick="closeUploadModal()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label>Pilih File Excel (.xlsx) atau JSON (.json)</label>
+                    <input type="file" id="fileUploadInput" class="form-control" accept=".xlsx,.xls,.json">
+                </div>
+                <div class="form-group">
+                    <label>Metode Penggabungan Database</label>
+                    <select id="uploadModeSelect" class="form-control">
+                        <option value="append">Gabungkan (Append) - Pertahankan data lama</option>
+                        <option value="replace">Timpa Penuh (Replace) - Ganti seluruh database</option>
+                    </select>
+                </div>
+                <div style="background:var(--slate-100); border-radius:10px; padding:1rem; font-size:0.85rem; color:var(--slate-700); line-height:1.5;">
+                    💡 <strong>Tips:</strong> Sebelum mengunggah, pastikan kolom Excel sesuai dengan template resmi PPID KKP.<br>
+                    <a href="/api/faq/template-excel" style="color:var(--blue-accent); font-weight:700; text-decoration:none;">👉 Unduh Template Excel Resmi Di Sini</a>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn-secondary" onclick="closeUploadModal()">Batal</button>
+                <button class="btn-upload" onclick="processUploadFile()">📤 Mulai Impor Data</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= MODAL TRANSKRIP LIVE CHAT (ESELON) ================= -->
+    <div id="transcriptModal" class="modal-overlay">
+        <div class="modal-card" style="max-width: 720px;">
+            <div class="modal-header">
+                <div>
+                    <h3 id="transcriptTitle">Transkrip Percakapan Pemohon</h3>
+                    <div id="transcriptSubtitle" style="font-size:0.82rem; color:rgba(255,255,255,0.8); margin-top:2px;">Memuat detail...</div>
+                </div>
+                <button class="btn-close" onclick="closeTranscriptModal()">&times;</button>
+            </div>
+            <div class="modal-body" style="background:#F8FAFC;">
+                <!-- PROFIL CARD PEMOHON -->
+                <div id="transcriptApplicantCard" style="background:white; border:1px solid var(--slate-200); border-radius:12px; padding:1rem; margin-bottom:1rem; font-size:0.85rem;">
+                    <!-- Rendered by JS -->
+                </div>
+
+                <div style="font-size:0.8rem; font-weight:700; color:var(--slate-600); margin-bottom:0.5rem; text-transform:uppercase;">
+                    💬 Aliran Percakapan WhatsApp:
+                </div>
+                <div id="transcriptChatContainer" class="chat-container">
+                    <!-- Chat bubbles rendered by JS -->
+                </div>
+            </div>
+            <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center;">
+                <div id="transcriptWaLinkContainer"></div>
+                <button class="btn-secondary" onclick="closeTranscriptModal()">Tutup Transkrip</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- TOAST NOTIFICATION -->
+    <div id="toastNotification" class="toast"></div>
+
+    <script>
+        // State Global Aplikasi
+        let currentAuthToken = localStorage.getItem('ppid_auth_token') || '';
+        let currentUserProfile = null;
+        let allFaqData = [];
+        let liveSessionsData = [];
+        let liveRefreshTimer = null;
+        let activeTranscriptPhone = null;
+
+        // Inisialisasi Saat Halaman Dimuat
+        document.addEventListener('DOMContentLoaded', () => {
+            checkAuthStatus();
+        });
+
+        // 1. CEK STATUS AUTENTIKASI
+        async function checkAuthStatus() {
+            try {
+                const res = await fetch('/api/auth/me', {
+                    headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    currentUserProfile = data.user;
+                    showDashboardView();
+                } else {
+                    showLoginView();
+                }
+            } catch (err) {
+                showLoginView();
+            }
+        }
+
+        function showLoginView() {
+            document.getElementById('loginView').style.display = 'flex';
+            document.getElementById('dashboardView').style.display = 'none';
+            if (liveRefreshTimer) clearInterval(liveRefreshTimer);
+        }
+
+        function showDashboardView() {
+            document.getElementById('loginView').style.display = 'none';
+            document.getElementById('dashboardView').style.display = 'flex';
+
+            if (currentUserProfile) {
+                document.getElementById('headerUserDisplayName').innerText = currentUserProfile.displayName || currentUserProfile.username;
+                document.getElementById('headerUserRoleBadge').innerText = currentUserProfile.role.toUpperCase();
+
+                // RBAC UI: Jika peran pimpinan (hanya pantau), sembunyikan tombol mutasi data FAQ
+                const isReadOnly = currentUserProfile.role === 'pimpinan';
+                const addBtn = document.querySelector('button[onclick="openAddModal()"]');
+                const uploadBtn = document.querySelector('button[onclick="openUploadModal()"]');
+                if (addBtn) addBtn.style.display = isReadOnly ? 'none' : 'inline-flex';
+                if (uploadBtn) uploadBtn.style.display = isReadOnly ? 'none' : 'inline-flex';
+            }
+
+            // Muat data awal
+            loadSystemStatus();
+            loadFaqList();
+            loadLiveSessions();
+
+            // Atur timer auto-refresh live chat jika aktif
+            toggleAutoRefresh(true);
+        }
+
+        // 2. HANDLER LOGIN & LOGOUT
+        async function handleLogin(e) {
+            e.preventDefault();
+            const usernameInput = document.getElementById('loginUsername').value.trim();
+            const passwordInput = document.getElementById('loginPassword').value;
+            const errorAlert = document.getElementById('loginErrorAlert');
+            const submitBtn = document.getElementById('loginSubmitBtn');
+
+            errorAlert.style.display = 'none';
+            submitBtn.disabled = true;
+            submitBtn.innerText = '⏳ Memverifikasi...';
+
+            try {
+                const res = await fetch('/api/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username: usernameInput, password: passwordInput })
+                });
+                const data = await res.json();
+
+                if (res.ok && data.success) {
+                    currentAuthToken = data.token;
+                    localStorage.setItem('ppid_auth_token', data.token);
+                    currentUserProfile = data.user;
+                    showToast('✅ ' + data.message);
+                    showDashboardView();
+                } else {
+                    errorAlert.innerText = data.message || 'Login gagal. Periksa kembali username dan kata sandi Anda.';
+                    errorAlert.style.display = 'block';
+                }
+            } catch (err) {
+                errorAlert.innerText = 'Gagal menghubungi server: ' + err.message;
+                errorAlert.style.display = 'block';
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.innerText = '🔐 Masuk ke Sistem';
+            }
+        }
+
+        async function handleLogout() {
+            if (!confirm('Apakah Anda yakin ingin keluar dari Portal PPID KKP?')) return;
+            try {
+                await fetch('/api/auth/logout', {
+                    method: 'POST',
+                    headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
+                });
+            } catch (e) {}
+
+            currentAuthToken = '';
+            localStorage.removeItem('ppid_auth_token');
+            currentUserProfile = null;
+            showLoginView();
+            showToast('👋 Anda telah berhasil keluar.');
+        }
+
+        // 3. NAVIGASI TAB
+        function switchTab(tabId) {
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.nav-tab-btn').forEach(el => el.classList.remove('active'));
+
+            document.getElementById(tabId).classList.add('active');
+
+            if (tabId === 'faqTab') document.getElementById('tabBtnFaq').classList.add('active');
+            if (tabId === 'liveTab') {
+                document.getElementById('tabBtnLive').classList.add('active');
+                loadLiveSessions(true);
+            }
+            if (tabId === 'rekapTab') document.getElementById('tabBtnRekap').classList.add('active');
+            if (tabId === 'securityTab') document.getElementById('tabBtnSecurity').classList.add('active');
+        }
+
+        // 4. MEMUAT STATUS SISTEM & IP LAN
+        async function loadSystemStatus() {
+            try {
+                const res = await fetch('/api/status');
+                const data = await res.json();
+                document.getElementById('totalFaqCount').innerText = data.totalFaq || 0;
+                document.getElementById('todayChatCount').innerText = data.todayRecords || 0;
+
+                const lanContainer = document.getElementById('lanIpListContainer');
+                if (data.networkIps && data.networkIps.length > 0) {
+                    lanContainer.innerHTML = data.networkIps.map(ip => 
+                        '• <strong>http://' + ip + ':' + (data.port || 3000) + '</strong> (Dapat diakses oleh komputer lain di jaringan KKP)'
+                    ).join('<br>');
+                } else {
+                    lanContainer.innerHTML = '• <strong>http://localhost:3000</strong> (Akses lokal komputer ini)';
+                }
+            } catch (e) {}
+        }
+
+        // 5. LIVE CHAT MONITORING (ESELON)
+        async function loadLiveSessions(isManual = false) {
+            try {
+                const res = await fetch('/api/livechat/sessions', {
+                    headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
+                });
+                if (res.status === 401) return showLoginView();
+
+                const data = await res.json();
+                if (data.success) {
+                    liveSessionsData = data.data || [];
+                    document.getElementById('metricLiveTotal').innerText = data.summary.total || 0;
+                    document.getElementById('metricLiveActive').innerText = data.summary.liveCsCount || 0;
+                    document.getElementById('metricLivePending').innerText = data.summary.pendingCount || 0;
+                    document.getElementById('metricLiveDone').innerText = data.summary.doneCount || 0;
+
+                    const activeTotal = (data.summary.liveCsCount || 0) + (data.summary.pendingCount || 0);
+                    const badge = document.getElementById('badgeLiveCount');
+                    badge.innerText = activeTotal;
+                    badge.className = activeTotal > 0 ? 'tab-badge green' : 'tab-badge';
+
+                    renderLiveSessions();
+
+                    // Jika transkrip sedang terbuka, perbarui transkrip secara otomatis
+                    if (activeTranscriptPhone) {
+                        loadTranscript(activeTranscriptPhone, false);
+                    }
+                }
+            } catch (e) {
+                console.error("Gagal memuat sesi live chat:", e);
+            }
+        }
+
+        function renderLiveSessions() {
+            const container = document.getElementById('liveSessionsContainer');
+            const search = (document.getElementById('liveSearchInput').value || '').toLowerCase().trim();
+            const filter = document.getElementById('liveStatusFilter').value;
+
+            let filtered = liveSessionsData;
+            if (filter) {
+                filtered = filtered.filter(s => s.status === filter);
+            }
+            if (search) {
+                filtered = filtered.filter(s => 
+                    (s.nama && s.nama.toLowerCase().includes(search)) ||
+                    (s.instansi && s.instansi.toLowerCase().includes(search)) ||
+                    (s.phone && s.phone.includes(search)) ||
+                    (s.trackingId && s.trackingId.toLowerCase().includes(search)) ||
+                    (s.pertanyaan && s.pertanyaan.toLowerCase().includes(search))
+                );
+            }
+
+            if (filtered.length === 0) {
+                container.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:3rem; background:white; border-radius:14px; border:1px solid var(--slate-200); color:var(--slate-600);">' +
+                    '📭 Belum ada sesi percakapan pemohon yang sesuai kriteria filter saat ini.' +
+                '</div>';
+                return;
+            }
+
+            container.innerHTML = filtered.map(s => {
+                let cardClass = 'session-card';
+                let badgeClass = 'status-badge';
+                if (s.isLiveCs) {
+                    cardClass += ' live-cs';
+                    badgeClass += ' live-cs';
+                } else if (s.isPending) {
+                    cardClass += ' pending';
+                    badgeClass += ' pending';
+                } else if (s.sumberJawaban === 'BOT') {
+                    badgeClass += ' ai';
+                } else {
+                    cardClass += ' closed';
+                    badgeClass += ' done';
+                }
+
+                const waDirectLink = s.cleanPhone ? 'https://wa.me/' + s.cleanPhone : '#';
+
+                return '<div class="' + cardClass + '">' +
+                    '<div>' +
+                        '<div class="session-header">' +
+                            '<div>' +
+                                '<div class="session-user-name">👤 ' + escapeHtml(s.nama) + '</div>' +
+                                '<div class="session-org">🏢 ' + escapeHtml(s.instansi) + '</div>' +
+                            '</div>' +
+                            '<span class="' + badgeClass + '">' + s.status + '</span>' +
+                        '</div>' +
+                        '<div class="session-body">' +
+                            '<strong>Pertanyaan:</strong> ' + escapeHtml(truncate(s.pertanyaan, 100)) + '<br>' +
+                            '<strong>Respon:</strong> ' + escapeHtml(truncate(s.jawaban, 90)) +
+                        '</div>' +
+                    '</div>' +
+                    '<div class="session-meta">' +
+                        '<div>' +
+                            '<span>🆔 ' + escapeHtml(s.trackingId) + '</span><br>' +
+                            '<span>🕒 ' + escapeHtml(s.waktu) + '</span>' +
+                        '</div>' +
+                        '<button class="btn-primary" style="padding:0.4rem 0.8rem; font-size:0.8rem;" onclick="openTranscriptModal(\\'' + s.cleanPhone + '\\')">' +
+                            '👁️ Transkrip' +
+                        '</button>' +
+                    '</div>' +
+                '</div>';
+            }).join('');
+        }
+
+        function toggleAutoRefresh(enable) {
+            if (liveRefreshTimer) clearInterval(liveRefreshTimer);
+            if (enable) {
+                liveRefreshTimer = setInterval(() => {
+                    loadLiveSessions();
+                }, 4000); // Polling setiap 4 detik
+            }
+        }
+
+        // 6. TRANSKRIP OBROLAN MODAL
+        async function openTranscriptModal(phone) {
+            activeTranscriptPhone = phone;
+            document.getElementById('transcriptModal').style.display = 'flex';
+            loadTranscript(phone, true);
+        }
+
+        function closeTranscriptModal() {
+            activeTranscriptPhone = null;
+            document.getElementById('transcriptModal').style.display = 'none';
+        }
+
+        async function loadTranscript(phone, showLoading = true) {
+            const chatBox = document.getElementById('transcriptChatContainer');
+            const cardBox = document.getElementById('transcriptApplicantCard');
+            if (showLoading) {
+                chatBox.innerHTML = '<div style="text-align:center; padding:1.5rem; color:var(--slate-600);">⏳ Memuat transkrip percakapan...</div>';
+            }
+
+            try {
+                const res = await fetch('/api/livechat/transcript?phone=' + phone, {
+                    headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    const app = data.applicant || {};
+                    document.getElementById('transcriptTitle').innerText = 'Transkrip: ' + (app.nama || 'Pemohon');
+                    document.getElementById('transcriptSubtitle').innerText = 'ID: ' + (app.trackingId || '-') + ' | HP: +' + phone;
+
+                    cardBox.innerHTML = '<div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:0.5rem;">' +
+                        '<div><strong>Nama Pemohon:</strong> ' + escapeHtml(app.nama) + '</div>' +
+                        '<div><strong>Instansi / Perusahaan:</strong> ' + escapeHtml(app.instansi) + '</div>' +
+                        '<div><strong>Alamat Email:</strong> ' + escapeHtml(app.email) + '</div>' +
+                        '<div><strong>Nomor WhatsApp:</strong> +' + phone + '</div>' +
+                        '<div><strong>ID Tracking:</strong> ' + escapeHtml(app.trackingId) + '</div>' +
+                        '<div><strong>Kategori Eselon:</strong> ' + escapeHtml(app.eselon || 'Setjen / PPID') + '</div>' +
+                    '</div>';
+
+                    document.getElementById('transcriptWaLinkContainer').innerHTML = 
+                        '<a href="https://wa.me/' + phone + '" target="_blank" class="btn-primary" style="text-decoration:none; font-size:0.85rem; padding:0.5rem 1rem;">' +
+                            '💬 Buka Chat di WhatsApp' +
+                        '</a>';
+
+                    const msgs = data.messages || [];
+                    if (msgs.length === 0) {
+                        chatBox.innerHTML = '<div style="text-align:center; padding:1.5rem; color:var(--slate-600);">Belum ada riwayat pesan obrolan untuk nomor ini.</div>';
+                    } else {
+                        chatBox.innerHTML = msgs.map(m => {
+                            let bClass = 'chat-bubble ' + m.role;
+                            let senderName = m.role === 'user' ? (app.nama || 'Pemohon') : (m.role === 'officer' ? '👨‍💻 Petugas PPID KKP' : '🤖 Asisten AI PPID');
+                            return '<div class="' + bClass + '">' +
+                                '<div class="chat-sender">' + escapeHtml(senderName) + '</div>' +
+                                '<div style="white-space:pre-wrap;">' + escapeHtml(m.text) + '</div>' +
+                                '<div class="chat-time">' + escapeHtml(m.timestamp || '') + '</div>' +
+                            '</div>';
+                        }).join('');
+                    }
+                }
+            } catch (err) {
+                chatBox.innerHTML = '<div style="color:var(--red); padding:1rem;">Gagal memuat transkrip: ' + err.message + '</div>';
+            }
+        }
+
+        // 7. MANAJEMEN FAQ
+        async function loadFaqList() {
+            try {
+                const res = await fetch('/api/faq', {
+                    headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
+                });
+                const data = await res.json();
+                if (data.success) {
+                    allFaqData = data.data || [];
+                    filterFaq();
+                }
+            } catch (e) {
+                console.error("Gagal memuat FAQ:", e);
+            }
+        }
+
+        function filterFaq() {
+            const search = (document.getElementById('searchInput').value || '').toLowerCase().trim();
+            const eselon = document.getElementById('eselonFilter').value;
+            const tbody = document.getElementById('faqTableBody');
+
+            let filtered = allFaqData;
+            if (eselon) {
+                filtered = filtered.filter(item => (item.eselon || '').toLowerCase().includes(eselon.toLowerCase()));
+            }
+            if (search) {
+                filtered = filtered.filter(item => {
+                    const kwStr = Array.isArray(item.keywords) ? item.keywords.join(' ') : (item.keywords || '');
+                    const ansStr = item.answer || item.jawaban || '';
+                    const qStr = item.pertanyaan || item.topik || '';
+                    return kwStr.toLowerCase().includes(search) || ansStr.toLowerCase().includes(search) || qStr.toLowerCase().includes(search);
+                });
+            }
+
+            if (filtered.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:2rem; color:var(--slate-600);">Tidak ada data FAQ yang cocok dengan pencarian Anda.</td></tr>';
+                return;
+            }
+
+            const isReadOnly = currentUserProfile && currentUserProfile.role === 'pimpinan';
+
+            tbody.innerHTML = filtered.map((item, idx) => {
+                const kwTags = Array.isArray(item.keywords) 
+                    ? item.keywords.map(k => '<span class="keyword-tag">' + escapeHtml(k) + '</span>').join('')
+                    : '<span class="keyword-tag">' + escapeHtml(item.keywords || '') + '</span>';
+
+                const realIndex = allFaqData.indexOf(item);
+
+                const actionButtons = isReadOnly
+                    ? '<span style="color:var(--slate-400); font-size:0.75rem; font-weight:600; padding:0.25rem 0.5rem; background:var(--slate-100); border-radius:4px;">👁️ Pantau</span>'
+                    : '<button class="btn-secondary" style="padding:0.35rem 0.65rem; margin-right:4px;" onclick="openEditModal(' + realIndex + ')" title="Edit FAQ">✏️</button>' +
+                      '<button class="btn-secondary" style="padding:0.35rem 0.65rem; color:var(--red);" onclick="deleteFaq(' + realIndex + ')" title="Hapus FAQ">🗑️</button>';
+
+                return '<tr>' +
+                    '<td style="text-align:center; font-weight:700; color:var(--slate-600);">' + (idx + 1) + '</td>' +
+                    '<td>' + kwTags + '</td>' +
+                    '<td><strong>' + escapeHtml(item.pertanyaan || item.topik || '-') + '</strong></td>' +
+                    '<td style="white-space:pre-wrap; line-height:1.45;">' + escapeHtml(truncate(item.answer || item.jawaban || '', 180)) + '</td>' +
+                    '<td><span class="eselon-pill">' + escapeHtml(item.eselon || 'Setjen / PPID') + '</span></td>' +
+                    '<td style="text-align:center; white-space:nowrap;">' + actionButtons + '</td>' +
+                '</tr>';
+            }).join('');
+        }
+
+        function openAddModal() {
+            document.getElementById('modalTitle').innerText = 'Tambah FAQ Baru';
+            document.getElementById('editIndex').value = '-1';
+            document.getElementById('modalKeywords').value = '';
+            document.getElementById('modalPertanyaan').value = '';
+            document.getElementById('modalEselon').value = 'Setjen / PPID';
+            document.getElementById('modalAnswer').value = '';
+            document.getElementById('faqModal').style.display = 'flex';
+        }
+
+        function openEditModal(index) {
+            const item = allFaqData[index];
+            if (!item) return;
+
+            document.getElementById('modalTitle').innerText = 'Edit Data FAQ (#' + (index + 1) + ')';
+            document.getElementById('editIndex').value = index;
+            document.getElementById('modalKeywords').value = Array.isArray(item.keywords) ? item.keywords.join(', ') : (item.keywords || '');
+            document.getElementById('modalPertanyaan').value = item.pertanyaan || item.topik || '';
+            document.getElementById('modalEselon').value = item.eselon || 'Setjen / PPID';
+            document.getElementById('modalAnswer').value = item.answer || item.jawaban || '';
+            document.getElementById('faqModal').style.display = 'flex';
+        }
+
+        function closeFaqModal() {
+            document.getElementById('faqModal').style.display = 'none';
+        }
+
+        async function saveFaq() {
+            const editIndex = parseInt(document.getElementById('editIndex').value, 10);
+            const keywords = document.getElementById('modalKeywords').value.trim();
+            const pertanyaan = document.getElementById('modalPertanyaan').value.trim();
+            const eselon = document.getElementById('modalEselon').value;
+            const answer = document.getElementById('modalAnswer').value.trim();
+
+            if (!keywords || !answer) {
+                alert('Kata Kunci dan Jawaban Resmi Bot wajib diisi.');
+                return;
+            }
+
+            const payload = { keywords, answer, pertanyaan, eselon };
+            const isEdit = editIndex >= 0;
+            const url = isEdit ? '/api/faq/' + editIndex : '/api/faq';
+            const method = isEdit ? 'PUT' : 'POST';
+
+            try {
+                const res = await fetch(url, {
+                    method: method,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + currentAuthToken
+                    },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    showToast('✅ ' + data.message);
+                    closeFaqModal();
+                    loadFaqList();
+                    loadSystemStatus();
+                } else {
+                    alert('Gagal menyimpan: ' + (data.message || 'Error'));
+                }
+            } catch (err) {
+                alert('Terjadi kesalahan jaringan: ' + err.message);
+            }
+        }
+
+        async function deleteFaq(index) {
+            const item = allFaqData[index];
+            if (!confirm('Apakah Anda yakin ingin menghapus FAQ ini?\\n\\n' + (item.pertanyaan || item.keywords))) return;
+
+            try {
+                const res = await fetch('/api/faq/' + index, {
+                    method: 'DELETE',
+                    headers: { 'Authorization': 'Bearer ' + currentAuthToken }
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    showToast('🗑️ ' + data.message);
+                    loadFaqList();
+                    loadSystemStatus();
+                } else {
+                    alert('Gagal menghapus: ' + (data.message || 'Error'));
+                }
+            } catch (err) {
+                alert('Kesalahan jaringan: ' + err.message);
+            }
+        }
+
+        // 8. UPLOAD / IMPORT FILE
+        function openUploadModal() {
+            document.getElementById('fileUploadInput').value = '';
+            document.getElementById('uploadModal').style.display = 'flex';
+        }
+
+        function closeUploadModal() {
+            document.getElementById('uploadModal').style.display = 'none';
+        }
+
+        async function processUploadFile() {
+            const fileInput = document.getElementById('fileUploadInput');
+            const mode = document.getElementById('uploadModeSelect').value;
+
+            if (!fileInput.files || fileInput.files.length === 0) {
+                alert('Silakan pilih file Excel (.xlsx) atau JSON (.json) terlebih dahulu.');
+                return;
+            }
+
+            const file = fileInput.files[0];
+            const reader = new FileReader();
+
+            reader.onload = async function(e) {
+                const base64Data = e.target.result.split(',')[1];
+                try {
+                    const res = await fetch('/api/faq/upload', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer ' + currentAuthToken
+                        },
+                        body: JSON.stringify({
+                            fileName: file.name,
+                            fileBase64: base64Data,
+                            mode: mode
+                        })
+                    });
+                    const data = await res.json();
+                    if (res.ok && data.success) {
+                        showToast('🎉 ' + data.message);
+                        closeUploadModal();
+                        loadFaqList();
+                        loadSystemStatus();
+                    } else {
+                        alert('Gagal impor: ' + (data.message || 'Error'));
+                    }
+                } catch (err) {
+                    alert('Terjadi kesalahan jaringan saat upload: ' + err.message);
+                }
+            };
+
+            reader.readAsDataURL(file);
+        }
+
+        function exportExcel() {
+            window.location.href = '/api/faq/export-excel';
+        }
+
+        // Helper Utilities
+        function showToast(msg) {
+            const toast = document.getElementById('toastNotification');
+            toast.innerText = msg;
+            toast.style.display = 'flex';
+            setTimeout(() => { toast.style.display = 'none'; }, 3500);
+        }
+
+        function escapeHtml(str) {
+            if (!str) return '';
+            return str.toString()
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+        }
+
+        function truncate(str, maxLen = 100) {
+            if (!str) return '';
+            return str.length > maxLen ? str.slice(0, maxLen) + '...' : str;
+        }
+    </script>
+</body>
+</html>`;
+}
+
+// Inisialisasi Server
+let serverInstance = null;
+
+function startServer(port = PORT) {
+    if (serverInstance) return serverInstance;
+
+    serverInstance = http.createServer(handleRequest);
+    serverInstance.listen(port, '0.0.0.0', () => {
+        const ips = getLocalIpList();
+        console.log(`\n======================================================`);
+        console.log(`🌊 [PORTAL ADMIN & MONITORING PPID KKP] Server Web Aktif!`);
+        console.log(`🔒 Dilengkapi Autentikasi Keamanan Pusdatin KKP`);
+        console.log(`💬 Pemantauan Real-Time Live Chat Eselon Aktif`);
+        console.log(`🖥️  Akses Komputer Lokal: http://localhost:${port}`);
+        if (ips.length > 0) {
+            console.log(`🌐 Akses Divisi Lain (Jaringan LAN / Wi-Fi Kantor KKP):`);
+            ips.forEach(ip => {
+                console.log(`   👉 http://${ip}:${port}`);
+            });
+        }
+        console.log(`📁 File Database FAQ: ${FAQ_PATH}`);
+        console.log(`======================================================\n`);
+    });
+
+    return serverInstance;
+}
+
+// Jika dijalankan langsung: node dashboardServer.js
+if (require.main === module) {
+    startServer(PORT);
+}
+
+module.exports = {
+    startServer,
+    setLiveChatDataSource,
+    readFaqFile,
+    writeFaqFileWithBackup,
+    handleRequest,
+    USERS,
+    activeSessions
+};

@@ -1,0 +1,63 @@
+flowchart TD
+    %% INITIATION
+    Start(["Masyarakat Mengirim Pesan WhatsApp<br/>(Bahasa Indonesia / English)"]) --> InputCheck["1. Analisis Profil & Sapaan Hangat<br/>• Deteksi & Filter Nama Pemohon<br/>• Sapaan: 'Halo #SahabatBahari Kak [Nama]'"]
+
+    InputCheck --> Intent{"2. Identifikasi Niat Pemohon<br/>(Intent Classification)"}
+
+    %% PILAR 1: MENU UTAMA
+    Intent -->|"Ketik '0' / Menu"| MenuUtama["Navigasi Menu Utama<br/>• 1. Profil & Tugas Pokok KKP<br/>• 2. Permohonan Info Online<br/>• 3. Regulasi & JDIH KKP<br/>• 4. Pendaftaran Awak Kapal (AKP)<br/>• 5. Panduan Bantuan Pemerintah<br/>• 6. Hubungi Petugas PPID"]
+
+    %% PILAR 2: BANTUAN
+    Intent -->|"Topik Bantuan"| CheckBantuan{"Cek Kedalaman Kebutuhan Bantuan"}
+    CheckBantuan -->|"Tanya Bantuan Umum<br/>'mau tanya bantuan'"| MenuBantuan["Tampilkan 5 Pilihan Bantuan:<br/>1. Perikanan Budidaya<br/>2. Alat Tangkap & Mesin Kapal<br/>3. Pengolahan & Mutu (PDU)<br/>4. Usaha Garam & Pesisir<br/>5. Pinjaman Modal LPMUKP 3%"]
+    CheckBantuan -->|"Tanya Bantuan Spesifik<br/>e.g. 'bantuan kapal'"| DirectBantuan["Informasi Langsung Bantuan:<br/>• Juknis Resmi Ditjen Terkait<br/>• Syarat Registrasi e-KUSUKA<br/>• Pengajuan Proposal Kelompok"]
+    MenuBantuan --> DirectBantuan
+
+    %% PILAR 3: LAPORAN & PENGADUAN
+    Intent -->|"Topik Laporan / Aduan"| CheckLapor{"Cek Kasus Laporan"}
+    CheckLapor -->|"Laporan Umum<br/>'ingin laporan'"| MenuLapor["Pilihan Kanal Resmi:<br/>1. Pengaduan Umum (SP4N-LAPOR)<br/>2. Destructive Fishing (PSDKP)<br/>3. Aduan Awak Kapal (AKP)"]
+    CheckLapor -->|"Kasus Spesifik<br/>e.g. 'bom ikan / penyu'"| DirectLapor["Pengalihan Langsung:<br/>• Hotline Ditjen PSDKP<br/>• Contact Center 141 (Bebas Antrean)"]
+    MenuLapor --> DirectLapor
+
+    %% PILAR 4: PRIVASI & REGULASI KIP
+    Intent -->|"Data Dikecualikan / Rahasia"| EscalatePrivacy["Proteksi UU No. 14 Tahun 2008 (KIP):<br/>• Kontak Personal Pimpinan / Data Internal<br/>• Pengalihan Santun ke Petugas Resmi PPID"]
+
+    %% PILAR 5: 2-LAYER AI ENGINE
+    Intent -->|"Pertanyaan Informasi / Layanan Umum"| Engine2Layer
+
+    subgraph Engine ["Arsitektur 2-Layer AI Hybrid Engine"]
+        Engine2Layer{"Pencocokan Jawaban"}
+        Engine2Layer -->|"Layer 1: FAQ Resmi KKP"| FastFAQ["Pencocokan Presisi (Regex/Keyword)<br/>• SLA < 1 Detik, Hemat Kuota<br/>• BST-F, E-Laut, Beasiswa, Jam GMB 4"]
+        Engine2Layer -->|"Layer 2: Gemini AI"| AIResponse["Contextual Synthesizer (LLM)<br/>• Pemahaman Bahasa Natural Alami<br/>• Grounded Context Regulasi KKP (Nol Halusinasi)"]
+    end
+
+    %% DELIVERY JAWABAN
+    FastFAQ --> BotAnswer["Jawaban Resmi Terkirim Disertai Footer Resolusi Mandiri"]
+    AIResponse --> BotAnswer
+    DetailBantuan --> BotAnswer
+    DirectBantuan --> BotAnswer
+    DirectLapor --> BotAnswer
+
+    %% FOOTER RESOLUSI
+    BotAnswer --> Resolution{"Tindakan Respon Pemohon"}
+
+    %% CABANG PETUGAS (HUMAN IN THE LOOP)
+    Resolution -->|"Balas 'BANTUAN' / Masalah Belum Selesai"| HumanLoop
+    EscalatePrivacy --> HumanLoop
+
+    subgraph HumanLoop ["Human-in-the-Loop (Eskalasi Petugas PPID)"]
+        AlertOfficer["Notifikasi Masuk ke WhatsApp Admin PPID<br/>• Ringkasan Pertanyaan Pemohon Disajikan Lengkap"]
+        AlertOfficer --> OfficerChat["Petugas Menjawab Langsung via WhatsApp Pribadi"]
+        OfficerChat --> OfficerDone["Petugas Mengetik Perintah '/selesai'"]
+    end
+
+    %% CABANG PENYELESAIAN MANDIRI (DONE)
+    Resolution -->|"Balas 'YA' / 'SELESAI'"| CloseSession["Sesi Ditandai Selesai (Status: DONE)<br/>• Memori Chat Sementara Dibersihkan (Privasi Data)"]
+    Resolution -->|"Ketik '0'"| MenuUtama
+    OfficerDone --> CloseSession
+
+    %% SURVEI IKM
+    CloseSession --> IKMSurvey["Survei Kepuasan Masyarakat (IKM)<br/>• Penilaian 1 - 5 Bintang Otomatis<br/>• Terhitung ke Indeks Mutu Pelayanan PPID"]
+
+    %% REKAPITULASI HARIAN
+    IKMSurvey --> DailyRecap["Otomatisasi Rekap Harian (Setiap Jam 16:00 WIB)<br/>• File Excel (.xlsx) Resmi & CSV Ringan<br/>• Deduplikasi per Nomor Telepon<br/>• Dikirim Otomatis ke Pimpinan Eselon I & II"]

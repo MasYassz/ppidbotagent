@@ -7,3 +7,12 @@ rekap_harian.json
 Presentasi_PPID_Bot_WhatsApp_KKP.pptx
 test-gemini.js
 test-error.js
+
+# Data pemohon, NIK, tiket, dan survey (UU PDP)
+data/
+!data/.gitkeep
+rekap/
+*.xlsx
+*.csv
+scratch/
+
