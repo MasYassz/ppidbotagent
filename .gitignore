@@ -17,3 +17,7 @@ logs/
 *.csv
 scratch/
 
+# Temporary files
+scratch/
+**/~$*
+
