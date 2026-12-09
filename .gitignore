@@ -1,7 +1,6 @@
 .env
 .wwebjs_auth/
 .wwebjs_cache/
-.webjs_auth_pribadi/
 node_modules/
 rekap_export/
 rekap_harian.json
