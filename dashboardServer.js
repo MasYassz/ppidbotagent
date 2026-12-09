@@ -13,12 +13,14 @@
  * ====================================================================
  */
 
+require('dotenv').config();
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const ExcelJS = require('exceljs');
+const tracker = require('./chatTracker');
 
 const PORT = process.env.DASHBOARD_PORT || process.env.PORT || 3000;
 const FAQ_PATH = path.join(__dirname, 'faq.json');
@@ -34,29 +36,172 @@ if (!fs.existsSync(BACKUP_DIR)) {
 
 /**
  * ====================================================================
- * 🔒 MODUL KEAMANAN & AUTENTIKASI PUSDATIN KKP
+ * 🔒 MODUL KEAMANAN & AUTENTIKASI PUSDATIN KKP (RBAC PER UNIT ESELON I)
  * ====================================================================
+ * - PUSDATIN (role: 'pusdatin', eselonScope: 'ALL') -> SATU-SATUNYA AKSES FULL
+ * - Pimpinan (role: 'pimpinan', eselonScope: 'ALL') -> Read-Only (Pantau Semua Unit)
+ * - Admin Unit Eselon I (role: 'eselon_admin', eselonScope: '<UNIT>') ->
+ *   HANYA dapat tambah/edit/hapus/upload FAQ milik unit Eselon-nya sendiri.
  */
+const ESELON_CANONICAL_MAP = [
+    { scope: 'Setjen / PPID', aliases: ['setjen / ppid', 'setjen', 'ppid', 'sekretariat jenderal', 'humas', 'biro', 'umum'] },
+    { scope: 'DJPT', aliases: ['djpt', 'ditjen perikanan tangkap', 'perikanan tangkap', 'tangkap'] },
+    { scope: 'DJPB', aliases: ['djpb', 'ditjen perikanan budidaya', 'ditjen perikanan budi daya', 'perikanan budidaya', 'perikanan budi daya', 'budidaya', 'budi daya'] },
+    { scope: 'PSDKP', aliases: ['psdkp', 'ditjen psdkp', 'pengawasan', 'ditjen pengawasan'] },
+    { scope: 'PKRL', aliases: ['pkrl', 'ditjen pkrl', 'ruang laut', 'pengelolaan kelautan'] },
+    { scope: 'PDSPKP', aliases: ['pdspkp', 'ditjen pdspkp', 'daya saing', 'penguatan daya saing'] },
+    { scope: 'BPPSDM', aliases: ['bppsdm', 'bppsdm kp', 'bpsdm', 'pendidikan', 'pelatihan', 'penyuluhan'] },
+    { scope: 'BPPMHKP', aliases: ['bppmhkp', 'bkipm', 'mutu', 'karantina', 'pengendalian mutu'] },
+    { scope: 'Itjen', aliases: ['itjen', 'inspektorat', 'inspektorat jenderal', 'wbs'] }
+];
+
+function normalizeEselonScope(rawEselon) {
+    if (!rawEselon || typeof rawEselon !== 'string') return 'Setjen / PPID';
+    const trimmed = rawEselon.trim();
+    if (!trimmed) return 'Setjen / PPID';
+    const lower = trimmed.toLowerCase();
+    for (const entry of ESELON_CANONICAL_MAP) {
+        if (lower === entry.scope.toLowerCase()) return entry.scope;
+    }
+    for (const entry of ESELON_CANONICAL_MAP) {
+        if (entry.aliases.some(a => lower === a || lower.includes(a))) {
+            return entry.scope;
+        }
+    }
+    return trimmed;
+}
+
 const USERS = [
-    {
-        username: process.env.DASHBOARD_ADMIN_USER || 'admin_ppid',
-        password: process.env.DASHBOARD_ADMIN_PASS || 'PpidKKP2026!',
-        role: 'admin',
-        displayName: 'Administrator PPID KKP'
-    },
-    {
-        username: process.env.DASHBOARD_LEADER_USER || 'pimpinan_kkp',
-        password: process.env.DASHBOARD_LEADER_PASS || 'BahariMaju2026!',
-        role: 'pimpinan',
-        displayName: 'Pimpinan Eselon KKP'
-    },
+    // 1. SATU-SATUNYA AKUN FULL ACCESS: PUSDATIN KKP
     {
         username: process.env.DASHBOARD_PUSDATIN_USER || 'pusdatin_kkp',
         password: process.env.DASHBOARD_PUSDATIN_PASS || 'PusdatinSecure2026!',
         role: 'pusdatin',
-        displayName: 'Tim Keamanan Pusdatin KKP'
+        eselonScope: 'ALL',
+        isFullAccess: true,
+        displayName: 'Tim Pusdatin KKP (Full Access)'
+    },
+    // 2. PIMPINAN ESELON (READ-ONLY MONITORING SEMUA UNIT)
+    {
+        username: process.env.DASHBOARD_LEADER_USER || 'pimpinan_kkp',
+        password: process.env.DASHBOARD_LEADER_PASS || 'BahariMaju2026!',
+        role: 'pimpinan',
+        eselonScope: 'ALL',
+        isFullAccess: false,
+        displayName: 'Pimpinan Eselon KKP (Pantau)'
+    },
+    // 3. AKUN ADMIN PER UNIT ESELON I (TERKUNCI HANYA KE UNIT MASING-MASING)
+    {
+        username: process.env.DASHBOARD_ADMIN_USER || 'admin_ppid',
+        password: process.env.DASHBOARD_ADMIN_PASS || 'PpidKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'Setjen / PPID',
+        isFullAccess: false,
+        displayName: 'Admin Unit Setjen / PPID'
+    },
+    {
+        username: process.env.DASHBOARD_DJPT_USER || 'admin_djpt',
+        password: process.env.DASHBOARD_DJPT_PASS || 'DjptKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'DJPT',
+        isFullAccess: false,
+        displayName: 'Admin Unit DJPT (Perikanan Tangkap)'
+    },
+    {
+        username: process.env.DASHBOARD_DJPB_USER || 'admin_djpb',
+        password: process.env.DASHBOARD_DJPB_PASS || 'DjpbKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'DJPB',
+        isFullAccess: false,
+        displayName: 'Admin Unit DJPB (Perikanan Budidaya)'
+    },
+    {
+        username: process.env.DASHBOARD_PSDKP_USER || 'admin_psdkp',
+        password: process.env.DASHBOARD_PSDKP_PASS || 'PsdkpKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'PSDKP',
+        isFullAccess: false,
+        displayName: 'Admin Unit Ditjen PSDKP'
+    },
+    {
+        username: process.env.DASHBOARD_PKRL_USER || 'admin_pkrl',
+        password: process.env.DASHBOARD_PKRL_PASS || 'PkrlKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'PKRL',
+        isFullAccess: false,
+        displayName: 'Admin Unit Ditjen PKRL'
+    },
+    {
+        username: process.env.DASHBOARD_PDSPKP_USER || 'admin_pdspkp',
+        password: process.env.DASHBOARD_PDSPKP_PASS || 'PdspkpKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'PDSPKP',
+        isFullAccess: false,
+        displayName: 'Admin Unit Ditjen PDSPKP'
+    },
+    {
+        username: process.env.DASHBOARD_BPPSDM_USER || 'admin_bppsdm',
+        password: process.env.DASHBOARD_BPPSDM_PASS || 'BppsdmKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'BPPSDM',
+        isFullAccess: false,
+        displayName: 'Admin Unit BPPSDM KP'
+    },
+    {
+        username: process.env.DASHBOARD_BPPMHKP_USER || 'admin_bppmhkp',
+        password: process.env.DASHBOARD_BPPMHKP_PASS || 'BppmhkpKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'BPPMHKP',
+        isFullAccess: false,
+        displayName: 'Admin Unit BPPMHKP'
+    },
+    {
+        username: process.env.DASHBOARD_ITJEN_USER || 'admin_itjen',
+        password: process.env.DASHBOARD_ITJEN_PASS || 'ItjenKKP2026!',
+        role: 'eselon_admin',
+        eselonScope: 'Itjen',
+        isFullAccess: false,
+        displayName: 'Admin Unit Inspektorat Jenderal (Itjen)'
     }
 ];
+
+function isFullAccessUser(user) {
+    return Boolean(user && user.role === 'pusdatin' && user.eselonScope === 'ALL');
+}
+
+function canUserModifyEselon(user, targetEselon) {
+    if (!user || !user.role) return false;
+    if (isFullAccessUser(user)) return true;
+    if (user.role === 'eselon_admin' && user.eselonScope) {
+        return normalizeEselonScope(targetEselon) === normalizeEselonScope(user.eselonScope);
+    }
+    return false;
+}
+
+/**
+ * Hak pantau Live Chat, Transkrip & Rekapitulasi Harian lintas unit:
+ * - PUSDATIN (Full Access), Pimpinan Eselon (Read-Only), dan PPID Utama (Setjen / PPID)
+ *   dapat memantau & memfilter seluruh unit Eselon I.
+ * - 8 Unit Eselon I teknis lainnya (DJPT, DJPB, PSDKP, PKRL, PDSPKP, BPPSDM, BPPMHKP, Itjen)
+ *   terkunci otomatis hanya untuk melihat sesi milik unitnya sendiri (UU PDP & kerahasiaan aduan).
+ */
+function canMonitorAllUnits(user) {
+    if (!user || !user.role) return false;
+    if (user.role === 'pusdatin' || user.role === 'pimpinan') return true;
+    if (user.role === 'eselon_admin' && normalizeEselonScope(user.eselonScope) === 'Setjen / PPID') {
+        return true;
+    }
+    return false;
+}
+
+function resolveEffectiveMonitorEselon(user, requestedEselon = '') {
+    if (!canMonitorAllUnits(user)) {
+        return normalizeEselonScope(user && user.eselonScope ? user.eselonScope : 'Setjen / PPID');
+    }
+    const cleanReq = (requestedEselon || '').trim();
+    if (!cleanReq || cleanReq.toUpperCase() === 'ALL') return null; // null = semua unit
+    return normalizeEselonScope(cleanReq);
+}
 
 // Penyimpanan sesi aktif (Token -> Data Sesi)
 const activeSessions = new Map();
@@ -76,7 +221,7 @@ function parseCookies(req) {
     return list;
 }
 
-function getAuthenticatedUser(req) {
+function getAuthenticatedUser(req, parsedUrl = null) {
     // 1. Cek Header Authorization: Bearer <token>
     const authHeader = req.headers.authorization;
     let token = null;
@@ -88,6 +233,11 @@ function getAuthenticatedUser(req) {
     if (!token) {
         const cookies = parseCookies(req);
         token = cookies['ppid_session'];
+    }
+
+    // 3. Cek Query Param token jika ada (misal unduhan langsung via browser)
+    if (!token && parsedUrl && parsedUrl.searchParams) {
+        token = parsedUrl.searchParams.get('token');
     }
 
     if (!token) return null;
@@ -106,10 +256,11 @@ function getAuthenticatedUser(req) {
 
 /**
  * Verifikasi peran pengguna (Role-Based Access Control / RBAC)
- * Role 'admin' & 'pusdatin' memiliki izin penuh modifikasi data.
- * Role 'pimpinan' hanya memiliki izin pantau / baca (Read-Only).
+ * - Role 'pusdatin' memiliki izin penuh (FULL ACCESS) ke seluruh unit Eselon I.
+ * - Role 'eselon_admin' hanya memiliki izin modifikasi FAQ untuk unit eselonScope miliknya.
+ * - Role 'pimpinan' hanya memiliki izin pantau / baca (Read-Only).
  */
-function checkUserRole(user, allowedRoles = ['admin', 'pusdatin']) {
+function checkUserRole(user, allowedRoles = ['pusdatin', 'eselon_admin']) {
     if (!user || !user.role) return false;
     return allowedRoles.includes(user.role);
 }
@@ -391,6 +542,9 @@ async function handleRequest(req, res) {
                 user: {
                     username: user.username,
                     role: user.role,
+                    eselonScope: user.eselonScope || 'ALL',
+                    isFullAccess: Boolean(user.isFullAccess),
+                    canMonitorAll: canMonitorAllUnits(user),
                     displayName: user.displayName
                 },
                 createdAt: Date.now(),
@@ -483,51 +637,115 @@ async function handleRequest(req, res) {
             return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
         }
 
-        let records = {};
-        let todayDate = new Date().toISOString().split('T')[0];
+        const requestedDate = (parsedUrl.searchParams.get('date') || 'today').trim();
+        const requestedEselon = (parsedUrl.searchParams.get('eselon') || '').trim();
+        const effectiveEselonFilter = resolveEffectiveMonitorEselon(user, requestedEselon);
+        const allowAllUnits = canMonitorAllUnits(user);
+
+        let todayDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+        let parsedRekap = { date: todayDate, records: {}, archive: {} };
         try {
             if (fs.existsSync(REKAP_FILE)) {
                 const raw = fs.readFileSync(REKAP_FILE, 'utf8');
-                const parsed = JSON.parse(raw);
-                records = parsed.records || {};
-                todayDate = parsed.date || todayDate;
+                parsedRekap = JSON.parse(raw);
+                todayDate = parsedRekap.date || todayDate;
             }
         } catch (e) {}
+
+        const todayRecordsObj = parsedRekap.records || {};
+        const archiveObj = parsedRekap.archive || {};
+
+        const countMatchingBucket = (recsObj) => {
+            const vals = Object.values(recsObj || {});
+            if (!effectiveEselonFilter) return vals.length;
+            return vals.filter(r => normalizeEselonScope(r.eselon) === effectiveEselonFilter).length;
+        };
+
+        // Susun daftar tanggal yang tersedia (hari ini + semua tanggal arsip, urut terbaru)
+        const dateMap = new Map();
+        dateMap.set(todayDate, {
+            date: todayDate,
+            count: countMatchingBucket(todayRecordsObj),
+            isToday: true
+        });
+        for (const [archDate, archRecs] of Object.entries(archiveObj)) {
+            if (!archDate) continue;
+            if (!dateMap.has(archDate)) {
+                dateMap.set(archDate, {
+                    date: archDate,
+                    count: countMatchingBucket(archRecs),
+                    isToday: archDate === todayDate
+                });
+            }
+        }
+        const availableDates = Array.from(dateMap.values()).sort((a, b) => b.date.localeCompare(a.date));
 
         const activeCsPhones = liveChatDataSource && typeof liveChatDataSource.getActiveCsUsers === 'function'
             ? liveChatDataSource.getActiveCsUsers()
             : [];
 
-        const sessions = Object.values(records).map(r => {
-            const cleanPhone = (r.cleanPhone || (r.phone ? r.phone.replace(/\D/g, '') : '')).toString();
-            const isLiveCs = activeCsPhones.includes(cleanPhone) || (r.sumberJawaban === 'MANUSIA' && !r.isClosed);
-            const isPending = (r.status || '').toLowerCase() === 'pending';
+        const mapRecordsForDate = (recsObj, dateStr, isTodayBucket) => {
+            return Object.entries(recsObj || {}).map(([recKey, r]) => {
+                const cleanPhone = (r.cleanPhone || (r.phone ? r.phone.replace(/\D/g, '') : '')).toString();
+                const isLiveCs = isTodayBucket && (activeCsPhones.includes(cleanPhone) || (r.sumberJawaban === 'MANUSIA' && !r.isClosed));
+                const isPending = isTodayBucket && ((r.status || '').toLowerCase() === 'pending');
 
-            let statusLabel = 'Selesai';
-            if (isLiveCs) statusLabel = 'Live Chat Petugas';
-            else if (isPending) statusLabel = 'Menunggu Petugas';
-            else if (r.sumberJawaban === 'BOT') statusLabel = 'Asisten AI';
+                let statusLabel = 'Selesai';
+                if (isLiveCs) statusLabel = 'Live Chat Petugas';
+                else if (isPending) statusLabel = 'Menunggu Petugas';
+                else if (r.sumberJawaban === 'BOT') statusLabel = 'Asisten AI';
 
-            return {
-                id: r.id,
-                phone: r.phone || cleanPhone,
-                cleanPhone: cleanPhone,
-                nama: r.nama || '-',
-                email: r.email || '-',
-                instansi: r.instansi || 'Perseorangan',
-                trackingId: r.trackingId || '-',
-                waktu: r.waktu || '-',
-                timestamp: r.timestamp || 0,
-                status: statusLabel,
-                isLiveCs: isLiveCs,
-                isPending: isPending,
-                eselon: r.eselon || 'Setjen / PPID',
-                pertanyaan: r.pertanyaan || '-',
-                jawaban: r.jawaban || '-',
-                sumberJawaban: r.sumberJawaban || 'BOT',
-                isClosed: Boolean(r.isClosed)
-            };
-        });
+                // Parsing fallback timestamp dari string tanggal jika record lama belum punya field timestamp
+                let ts = Number(r.timestamp) || 0;
+                if (!ts && dateStr) {
+                    const parsedTs = Date.parse(`${dateStr}T00:00:00+07:00`);
+                    if (!Number.isNaN(parsedTs)) ts = parsedTs;
+                }
+
+                return {
+                    id: r.id || recKey,
+                    sessionDate: dateStr,
+                    phone: r.phone || cleanPhone,
+                    cleanPhone: cleanPhone,
+                    nama: r.nama || '-',
+                    email: r.email || '-',
+                    instansi: r.instansi || 'Perseorangan',
+                    trackingId: r.trackingId || '-',
+                    waktu: r.waktu || dateStr,
+                    timestamp: ts,
+                    status: statusLabel,
+                    isLiveCs: isLiveCs,
+                    isPending: isPending,
+                    eselon: normalizeEselonScope(r.eselon),
+                    pertanyaan: r.pertanyaan || '-',
+                    jawaban: r.jawaban || '-',
+                    sumberJawaban: r.sumberJawaban || 'BOT',
+                    isClosed: isTodayBucket ? Boolean(r.isClosed) : true
+                };
+            });
+        };
+
+        let sessions = [];
+        let selectedDate = todayDate;
+        if (requestedDate === 'all') {
+            selectedDate = 'all';
+            sessions.push(...mapRecordsForDate(todayRecordsObj, todayDate, true));
+            for (const [archDate, archRecs] of Object.entries(archiveObj)) {
+                if (archDate === todayDate) continue;
+                sessions.push(...mapRecordsForDate(archRecs, archDate, false));
+            }
+        } else if (requestedDate === 'today' || requestedDate === todayDate) {
+            selectedDate = todayDate;
+            sessions = mapRecordsForDate(todayRecordsObj, todayDate, true);
+        } else {
+            selectedDate = requestedDate;
+            sessions = mapRecordsForDate(archiveObj[requestedDate] || {}, requestedDate, false);
+        }
+
+        // Enforced filter & isolasi Unit Eselon I
+        if (effectiveEselonFilter) {
+            sessions = sessions.filter(s => s.eselon === effectiveEselonFilter);
+        }
 
         // Urutkan: yang sedang Live / Pending paling atas, lalu kronologis terbaru
         sessions.sort((a, b) => {
@@ -535,7 +753,8 @@ async function handleRequest(req, res) {
             if (!a.isLiveCs && b.isLiveCs) return 1;
             if (a.isPending && !b.isPending) return -1;
             if (!a.isPending && b.isPending) return 1;
-            return (b.timestamp || 0) - (a.timestamp || 0);
+            if ((b.timestamp || 0) !== (a.timestamp || 0)) return (b.timestamp || 0) - (a.timestamp || 0);
+            return (b.sessionDate || '').localeCompare(a.sessionDate || '');
         });
 
         const summary = {
@@ -546,7 +765,17 @@ async function handleRequest(req, res) {
         };
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ success: true, date: todayDate, summary, data: sessions }));
+        return res.end(JSON.stringify({
+            success: true,
+            date: todayDate,
+            selectedDate,
+            selectedEselon: effectiveEselonFilter || 'ALL',
+            canMonitorAll: allowAllUnits,
+            monitorScope: allowAllUnits ? 'ALL' : user.eselonScope,
+            availableDates,
+            summary,
+            data: sessions
+        }));
     }
 
     // ==========================================
@@ -560,32 +789,90 @@ async function handleRequest(req, res) {
         }
 
         const targetPhone = (parsedUrl.searchParams.get('phone') || '').replace(/\D/g, '');
-        if (!targetPhone) {
+        const targetSessionId = (parsedUrl.searchParams.get('sessionId') || '').trim();
+        const targetDate = (parsedUrl.searchParams.get('date') || '').trim();
+        if (!targetPhone && !targetSessionId) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: 'Parameter phone wajib diisi.' }));
         }
 
         let messages = [];
         let applicant = null;
+        let isArchivedLookup = false;
 
-        // Ambil riwayat chat multi-turn dari memory jika terhubung
-        if (liveChatDataSource && typeof liveChatDataSource.getUserChatHistory === 'function') {
-            const rawHistory = liveChatDataSource.getUserChatHistory(targetPhone);
-            if (Array.isArray(rawHistory) && rawHistory.length > 0) {
-                messages = rawHistory.map(m => ({
-                    role: m.role === 'user' ? 'user' : 'bot',
-                    text: m.text,
-                    timestamp: m.timestamp ? new Date(m.timestamp).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB' : ''
-                }));
-            }
-        }
-
-        // Cari data profil pemohon di rekap_harian.json
+        // Cari data profil & sesi pemohon di rekap_harian.json (hari ini maupun arsip hari sebelumnya)
         try {
             if (fs.existsSync(REKAP_FILE)) {
                 const rekap = JSON.parse(fs.readFileSync(REKAP_FILE, 'utf8'));
-                const recs = Object.values(rekap.records || {});
-                const found = recs.find(r => (r.cleanPhone || '').toString() === targetPhone);
+                const todayDate = rekap.date || '';
+                const archiveObj = rekap.archive || {};
+
+                const matchRecordInBucket = (bucketObj) => {
+                    const entries = Object.entries(bucketObj || {});
+                    if (targetSessionId) {
+                        const byId = entries.find(([key, r]) => (r.id || key) === targetSessionId);
+                        if (byId) return byId[1];
+                    }
+                    if (targetPhone) {
+                        const matchingPhone = entries
+                            .map(([, r]) => r)
+                            .filter(r => {
+                                const cp = (r.cleanPhone || (r.phone ? r.phone.replace(/\D/g, '') : '')).toString();
+                                return cp === targetPhone;
+                            });
+                        if (matchingPhone.length > 0) {
+                            matchingPhone.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+                            return matchingPhone[0];
+                        }
+                    }
+                    return null;
+                };
+
+                let found = null;
+                if (targetDate && targetDate !== 'today' && targetDate !== 'all' && targetDate !== todayDate) {
+                    found = matchRecordInBucket(archiveObj[targetDate]);
+                    isArchivedLookup = true;
+                } else {
+                    found = matchRecordInBucket(rekap.records);
+                    if (!found) {
+                        // Cari mundur di arsip tanggal sebelumnya (terbaru ke terlama)
+                        const archDatesDesc = Object.keys(archiveObj).sort((a, b) => b.localeCompare(a));
+                        for (const d of archDatesDesc) {
+                            const hit = matchRecordInBucket(archiveObj[d]);
+                            if (hit) {
+                                found = hit;
+                                isArchivedLookup = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Enforced isolasi Transkrip per Unit Eselon I (UU PDP & kerahasiaan aduan)
+                if (!canMonitorAllUnits(user)) {
+                    const userUnit = normalizeEselonScope(user.eselonScope);
+                    const foundUnit = found ? normalizeEselonScope(found.eselon) : null;
+                    if (!found || foundUnit !== userUnit) {
+                        res.writeHead(403, { 'Content-Type': 'application/json' });
+                        return res.end(JSON.stringify({
+                            success: false,
+                            message: `Akses ditolak: Akun unit ${userUnit} tidak diizinkan membuka transkrip milik unit ${foundUnit || 'lain'}.`
+                        }));
+                    }
+                }
+
+                // Ambil riwayat chat multi-turn dari memory HANYA untuk sesi aktif hari ini (bukan arsip hari lalu)
+                if (!isArchivedLookup && (!found || !found.isClosed) && targetPhone && liveChatDataSource && typeof liveChatDataSource.getUserChatHistory === 'function') {
+                    const rawHistory = liveChatDataSource.getUserChatHistory(targetPhone);
+                    if (Array.isArray(rawHistory) && rawHistory.length > 0) {
+                        messages = rawHistory.map(m => ({
+                            role: m.role === 'user' ? 'user' : 'bot',
+                            text: m.text,
+                            timestamp: m.timestamp ? new Date(m.timestamp).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB' : ''
+                        }));
+                    }
+                }
+
                 if (found) {
                     applicant = {
                         nama: found.nama || '-',
@@ -598,7 +885,7 @@ async function handleRequest(req, res) {
                         waktu: found.waktu
                     };
 
-                    // Jika memory kosong, rekonstruksi dialog dari record rekap
+                    // Jika memory kosong atau sedang melihat sesi arsip/tertutup, rekonstruksi dialog dari record rekap
                     if (messages.length === 0) {
                         if (found.pertanyaan) {
                             messages.push({
@@ -650,9 +937,19 @@ async function handleRequest(req, res) {
         const faqList = readFaqFile();
         const search = (parsedUrl.searchParams.get('q') || '').toLowerCase().trim();
 
-        let filtered = faqList;
+        const enriched = faqList.map((item, idx) => {
+            const normalizedEselon = normalizeEselonScope(item.eselon);
+            return {
+                ...item,
+                _index: idx,
+                eselon: normalizedEselon,
+                canEdit: canUserModifyEselon(user, normalizedEselon)
+            };
+        });
+
+        let filtered = enriched;
         if (search) {
-            filtered = faqList.filter(item => {
+            filtered = enriched.filter(item => {
                 const kwStr = Array.isArray(item.keywords) ? item.keywords.join(' ') : (item.keywords || '');
                 const ansStr = item.answer || item.jawaban || '';
                 return kwStr.toLowerCase().includes(search) || ansStr.toLowerCase().includes(search);
@@ -664,12 +961,14 @@ async function handleRequest(req, res) {
             success: true,
             total: faqList.length,
             count: filtered.length,
+            userScope: user.eselonScope || 'ALL',
+            isFullAccess: isFullAccessUser(user),
             data: filtered
         }));
     }
 
     // ==========================================
-    // 8. ENDPOINT TAMBAH FAQ BARU (POST /api/faq) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // 8. ENDPOINT TAMBAH FAQ BARU (POST /api/faq) - PROTECTED (PUSDATIN FULL / ESELON OWN UNIT ONLY)
     // ==========================================
     if (pathname === '/api/faq' && method === 'POST') {
         const user = getAuthenticatedUser(req);
@@ -678,7 +977,7 @@ async function handleRequest(req, res) {
             return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
         }
 
-        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+        if (!checkUserRole(user, ['pusdatin', 'eselon_admin'])) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
         }
@@ -701,14 +1000,30 @@ async function handleRequest(req, res) {
                 return res.end(JSON.stringify({ success: false, message: 'Minimal masukkan 1 kata kunci.' }));
             }
 
+            // Enforced RBAC Unit Eselon I
+            let resolvedEselon;
+            if (isFullAccessUser(user)) {
+                resolvedEselon = normalizeEselonScope(eselon || 'Setjen / PPID');
+            } else {
+                const requestedEselon = eselon && eselon.trim() ? normalizeEselonScope(eselon) : user.eselonScope;
+                if (!canUserModifyEselon(user, requestedEselon)) {
+                    res.writeHead(403, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({
+                        success: false,
+                        message: `Akses ditolak: Akun unit ${user.eselonScope} tidak diizinkan menambahkan FAQ untuk unit ${requestedEselon}.`
+                    }));
+                }
+                resolvedEselon = user.eselonScope;
+            }
+
             const faqList = readFaqFile();
             const newFaq = {
                 keywords: kwArray,
-                answer: answer.trim()
+                answer: answer.trim(),
+                eselon: resolvedEselon
             };
             if (pertanyaan) newFaq.pertanyaan = pertanyaan.trim();
             if (kategori) newFaq.kategori = kategori.trim();
-            if (eselon) newFaq.eselon = eselon.trim();
 
             faqList.unshift(newFaq);
             const ok = writeFaqFileWithBackup(faqList, 'add');
@@ -721,7 +1036,7 @@ async function handleRequest(req, res) {
             res.writeHead(201, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
                 success: true,
-                message: 'FAQ baru berhasil ditambahkan dan langsung aktif di bot!',
+                message: `FAQ baru untuk unit ${resolvedEselon} berhasil ditambahkan dan langsung aktif di bot!`,
                 data: newFaq
             }));
         } catch (err) {
@@ -731,7 +1046,7 @@ async function handleRequest(req, res) {
     }
 
     // ==========================================
-    // 9. ENDPOINT UPDATE FAQ (PUT /api/faq/:index) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // 9. ENDPOINT UPDATE FAQ (PUT /api/faq/:index) - PROTECTED (PUSDATIN FULL / ESELON OWN UNIT ONLY)
     // ==========================================
     if (pathname.startsWith('/api/faq/') && method === 'PUT') {
         const user = getAuthenticatedUser(req);
@@ -740,7 +1055,7 @@ async function handleRequest(req, res) {
             return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
         }
 
-        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+        if (!checkUserRole(user, ['pusdatin', 'eselon_admin'])) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
         }
@@ -758,6 +1073,23 @@ async function handleRequest(req, res) {
                 return res.end(JSON.stringify({ success: false, message: 'Data FAQ tidak ditemukan.' }));
             }
 
+            const existingEselon = normalizeEselonScope(faqList[targetIdx].eselon);
+            if (!canUserModifyEselon(user, existingEselon)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({
+                    success: false,
+                    message: `Akses ditolak: Akun unit ${user.eselonScope} tidak diizinkan mengubah FAQ milik unit ${existingEselon}.`
+                }));
+            }
+
+            if (!isFullAccessUser(user) && eselon !== undefined && eselon && normalizeEselonScope(eselon) !== user.eselonScope) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({
+                    success: false,
+                    message: `Akses ditolak: Akun unit ${user.eselonScope} tidak dapat memindahkan FAQ ke unit ${normalizeEselonScope(eselon)}.`
+                }));
+            }
+
             let kwArray = Array.isArray(keywords)
                 ? keywords.map(k => k.trim().toLowerCase()).filter(Boolean)
                 : (keywords ? keywords.split(',').map(k => k.trim().toLowerCase()).filter(Boolean) : faqList[targetIdx].keywords);
@@ -766,7 +1098,9 @@ async function handleRequest(req, res) {
             if (answer) faqList[targetIdx].answer = answer.trim();
             if (pertanyaan !== undefined) faqList[targetIdx].pertanyaan = pertanyaan ? pertanyaan.trim() : undefined;
             if (kategori !== undefined) faqList[targetIdx].kategori = kategori ? kategori.trim() : undefined;
-            if (eselon !== undefined) faqList[targetIdx].eselon = eselon ? eselon.trim() : undefined;
+            faqList[targetIdx].eselon = isFullAccessUser(user)
+                ? (eselon ? normalizeEselonScope(eselon) : existingEselon)
+                : user.eselonScope;
 
             const ok = writeFaqFileWithBackup(faqList, 'edit');
             if (!ok) {
@@ -787,7 +1121,7 @@ async function handleRequest(req, res) {
     }
 
     // ==========================================
-    // 10. ENDPOINT HAPUS FAQ (DELETE /api/faq/:index) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // 10. ENDPOINT HAPUS FAQ (DELETE /api/faq/:index) - PROTECTED (PUSDATIN FULL / ESELON OWN UNIT ONLY)
     // ==========================================
     if (pathname.startsWith('/api/faq/') && method === 'DELETE') {
         const user = getAuthenticatedUser(req);
@@ -796,7 +1130,7 @@ async function handleRequest(req, res) {
             return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
         }
 
-        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+        if (!checkUserRole(user, ['pusdatin', 'eselon_admin'])) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
         }
@@ -808,6 +1142,15 @@ async function handleRequest(req, res) {
         if (isNaN(targetIdx) || targetIdx < 0 || targetIdx >= faqList.length) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: 'Data FAQ tidak ditemukan.' }));
+        }
+
+        const existingEselon = normalizeEselonScope(faqList[targetIdx].eselon);
+        if (!canUserModifyEselon(user, existingEselon)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: false,
+                message: `Akses ditolak: Akun unit ${user.eselonScope} tidak diizinkan menghapus FAQ milik unit ${existingEselon}.`
+            }));
         }
 
         const removed = faqList.splice(targetIdx, 1);
@@ -827,7 +1170,7 @@ async function handleRequest(req, res) {
     }
 
     // ==========================================
-    // 11. ENDPOINT UPLOAD / IMPORT EXCEL & JSON (POST /api/faq/upload) - PROTECTED (ADMIN/PUSDATIN ONLY)
+    // 11. ENDPOINT UPLOAD / IMPORT EXCEL & JSON (POST /api/faq/upload) - PROTECTED (PUSDATIN FULL / ESELON OWN UNIT ONLY)
     // ==========================================
     if (pathname === '/api/faq/upload' && method === 'POST') {
         const user = getAuthenticatedUser(req);
@@ -836,7 +1179,7 @@ async function handleRequest(req, res) {
             return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
         }
 
-        if (!checkUserRole(user, ['admin', 'pusdatin'])) {
+        if (!checkUserRole(user, ['pusdatin', 'eselon_admin'])) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: 'Akses ditolak: Akun dengan peran ini hanya memiliki izin pantau (Read-Only).' }));
         }
@@ -943,8 +1286,69 @@ async function handleRequest(req, res) {
                 return res.end(JSON.stringify({ success: false, message: 'Tidak ada baris data valid yang dapat dibaca dari file tersebut.' }));
             }
 
+            // Enforced RBAC Unit Eselon I pada proses Upload / Import:
+            // - Pusdatin (Full Access): bebas mengimpor FAQ untuk unit mana pun & replace seluruh DB.
+            // - Admin Unit Eselon I:
+            //   1. Jika ada baris yang secara eksplisit mencantumkan unit Eselon LAIN -> TOLAK (403).
+            //   2. Baris yang kolom eselon-nya kosong otomatis dikunci ke unit user.eselonScope.
+            //   3. Jika mode === 'replace', HANYA menimpa FAQ milik unit user.eselonScope saja
+            //      (FAQ milik unit Eselon lain tetap 100% aman dan tidak tersentuh!).
+            const sanitizedImportFaq = [];
+            for (let i = 0; i < parsedNewFaq.length; i++) {
+                const rawItem = parsedNewFaq[i];
+                const rawKw = rawItem.keywords || rawItem.kata_kunci;
+                const kwArray = Array.isArray(rawKw)
+                    ? rawKw.map(k => String(k).trim().toLowerCase()).filter(Boolean)
+                    : String(rawKw || '').split(/[,;\n]/).map(k => k.trim().toLowerCase()).filter(Boolean);
+                const ansText = String(rawItem.answer || rawItem.jawaban || '').trim();
+                if (kwArray.length === 0 || !ansText) continue;
+
+                const explicitEselon = rawItem.eselon ? String(rawItem.eselon).trim() : '';
+                let finalEselon;
+                if (isFullAccessUser(user)) {
+                    finalEselon = normalizeEselonScope(explicitEselon || 'Setjen / PPID');
+                } else {
+                    if (explicitEselon) {
+                        const normalizedRowEselon = normalizeEselonScope(explicitEselon);
+                        if (!canUserModifyEselon(user, normalizedRowEselon)) {
+                            res.writeHead(403, { 'Content-Type': 'application/json' });
+                            return res.end(JSON.stringify({
+                                success: false,
+                                message: `Akses ditolak pada baris #${i + 1}: Akun unit ${user.eselonScope} tidak diizinkan mengunggah FAQ milik unit ${normalizedRowEselon}. Pastikan seluruh baris pada file hanya untuk unit ${user.eselonScope}.`
+                            }));
+                        }
+                    }
+                    finalEselon = user.eselonScope;
+                }
+
+                const cleanItem = {
+                    keywords: kwArray,
+                    answer: ansText,
+                    eselon: finalEselon
+                };
+                if (rawItem.pertanyaan || rawItem.topik) cleanItem.pertanyaan = String(rawItem.pertanyaan || rawItem.topik).trim();
+                if (rawItem.kategori) cleanItem.kategori = String(rawItem.kategori).trim();
+                sanitizedImportFaq.push(cleanItem);
+            }
+
+            if (sanitizedImportFaq.length === 0) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'Tidak ada baris data valid yang dapat dibaca dari file tersebut.' }));
+            }
+
             const currentFaq = readFaqFile();
-            let finalFaq = mode === 'replace' ? parsedNewFaq : [...parsedNewFaq, ...currentFaq];
+            let finalFaq;
+            if (mode === 'replace') {
+                if (isFullAccessUser(user)) {
+                    finalFaq = sanitizedImportFaq;
+                } else {
+                    // Pertahankan seluruh FAQ milik unit Eselon lain, hanya timpa milik unit sendiri
+                    const otherUnitsFaq = currentFaq.filter(item => normalizeEselonScope(item.eselon) !== user.eselonScope);
+                    finalFaq = [...sanitizedImportFaq, ...otherUnitsFaq];
+                }
+            } else {
+                finalFaq = [...sanitizedImportFaq, ...currentFaq];
+            }
 
             const ok = writeFaqFileWithBackup(finalFaq, 'import_upload');
             if (!ok) {
@@ -952,11 +1356,12 @@ async function handleRequest(req, res) {
                 return res.end(JSON.stringify({ success: false, message: 'Gagal menyimpan hasil impor ke basis data.' }));
             }
 
+            const scopeMsg = isFullAccessUser(user) ? 'seluruh unit' : `unit ${user.eselonScope}`;
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
                 success: true,
-                message: `Berhasil mengimpor ${parsedNewFaq.length} data FAQ baru! Total FAQ aktif sekarang: ${finalFaq.length}`,
-                importedCount: parsedNewFaq.length,
+                message: `Berhasil mengimpor ${sanitizedImportFaq.length} data FAQ baru (${scopeMsg})! Total FAQ aktif sekarang: ${finalFaq.length}`,
+                importedCount: sanitizedImportFaq.length,
                 totalCount: finalFaq.length
             }));
         } catch (err) {
@@ -989,6 +1394,172 @@ async function handleRequest(req, res) {
             await workbook.xlsx.write(res);
             return res.end();
         } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 12b. ENDPOINT DOWNLOAD REKAP HARIAN EXCEL (GET /api/rekap/export-excel) - PROTECTED
+    // ==========================================
+    if (pathname === '/api/rekap/export-excel' && method === 'GET') {
+        const user = getAuthenticatedUser(req, parsedUrl);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        try {
+            const rawDate = (parsedUrl.searchParams.get('date') || '').trim();
+            const targetDate = (rawDate && rawDate !== 'today' && rawDate !== 'all') ? rawDate : null;
+            const requestedEselon = (parsedUrl.searchParams.get('eselon') || '').trim();
+            const effectiveEselon = resolveEffectiveMonitorEselon(user, requestedEselon);
+            const recapResult = await tracker.generateExcelRecap(targetDate, effectiveEselon);
+
+            if (!fs.existsSync(recapResult.filePath)) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'File rekap Excel belum tersedia.' }));
+            }
+
+            const fileBuffer = fs.readFileSync(recapResult.filePath);
+            res.writeHead(200, {
+                'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                'Content-Disposition': `attachment; filename="${recapResult.fileName}"`,
+                'Content-Length': fileBuffer.length
+            });
+            return res.end(fileBuffer);
+        } catch (err) {
+            console.error('[REKAP-EXPORT] Error export rekap Excel:', err);
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 12c. ENDPOINT DOWNLOAD REKAP HARIAN CSV (GET /api/rekap/export-csv) - PROTECTED
+    // ==========================================
+    if (pathname === '/api/rekap/export-csv' && method === 'GET') {
+        const user = getAuthenticatedUser(req, parsedUrl);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        try {
+            const rawDate = (parsedUrl.searchParams.get('date') || '').trim();
+            const targetDate = (rawDate && rawDate !== 'today' && rawDate !== 'all') ? rawDate : null;
+            const requestedEselon = (parsedUrl.searchParams.get('eselon') || '').trim();
+            const effectiveEselon = resolveEffectiveMonitorEselon(user, requestedEselon);
+            const recapResult = await tracker.generateExcelRecap(targetDate, effectiveEselon);
+            const csvFileName = recapResult.fileName.replace(/\.xlsx$/, '.csv');
+
+            if (!fs.existsSync(recapResult.csvPath)) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, message: 'File rekap CSV belum tersedia.' }));
+            }
+
+            const fileBuffer = fs.readFileSync(recapResult.csvPath);
+            res.writeHead(200, {
+                'Content-Type': 'text/csv; charset=utf-8',
+                'Content-Disposition': `attachment; filename="${csvFileName}"`,
+                'Content-Length': fileBuffer.length
+            });
+            return res.end(fileBuffer);
+        } catch (err) {
+            console.error('[REKAP-EXPORT] Error export rekap CSV:', err);
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: err.message }));
+        }
+    }
+
+    // ==========================================
+    // 12d. ENDPOINT RINGKASAN REKAP HARIAN (GET /api/rekap/summary) - PROTECTED
+    // ==========================================
+    if (pathname === '/api/rekap/summary' && method === 'GET') {
+        const user = getAuthenticatedUser(req, parsedUrl);
+        if (!user) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, message: 'Autentikasi diperlukan. Harap login.' }));
+        }
+
+        try {
+            const rekapData = tracker.loadRekapData();
+            const todayStr = rekapData.date || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+            const requestedDate = (parsedUrl.searchParams.get('date') || 'today').trim();
+            const requestedEselon = (parsedUrl.searchParams.get('eselon') || '').trim();
+            const effectiveEselon = resolveEffectiveMonitorEselon(user, requestedEselon);
+            const allowAllUnits = canMonitorAllUnits(user);
+            const archiveObj = rekapData.archive || {};
+
+            let records = [];
+            let selectedDate = todayStr;
+            if (requestedDate === 'today' || requestedDate === todayStr) {
+                selectedDate = todayStr;
+                records = Object.values(rekapData.records || {});
+            } else {
+                selectedDate = requestedDate;
+                records = Object.values(archiveObj[requestedDate] || {});
+            }
+
+            if (effectiveEselon) {
+                records = records.filter(r => normalizeEselonScope(r.eselon) === effectiveEselon);
+            }
+
+            records.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+            const totalRecords = records.length;
+            const totalInformasi = records.filter(r => (r.kategori || '').toLowerCase() === 'informasi').length;
+            const totalPengaduan = records.filter(r => (r.kategori || '').toLowerCase() === 'pengaduan').length;
+            const totalDone = records.filter(r => (r.status || '').toLowerCase() === 'done').length;
+            const totalPending = records.filter(r => (r.status || '').toLowerCase() === 'pending').length;
+            const totalManusia = records.filter(r => r.sumberJawaban === 'MANUSIA').length;
+            const totalBot = records.filter(r => r.sumberJawaban !== 'MANUSIA' && (r.status || '').toLowerCase() === 'done').length;
+
+            const countBucket = (obj) => {
+                const vals = Object.values(obj || {});
+                if (!effectiveEselon) return vals.length;
+                return vals.filter(r => normalizeEselonScope(r.eselon) === effectiveEselon).length;
+            };
+
+            const archiveDates = Object.keys(archiveObj).sort((a, b) => b.localeCompare(a));
+            const availableDates = [
+                { date: todayStr, count: countBucket(rekapData.records), isToday: true },
+                ...archiveDates
+                    .filter(d => d !== todayStr)
+                    .map(d => ({ date: d, count: countBucket(archiveObj[d]), isToday: false }))
+            ];
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: true,
+                todayDate: todayStr,
+                selectedDate,
+                selectedEselon: effectiveEselon || 'ALL',
+                canMonitorAll: allowAllUnits,
+                monitorScope: allowAllUnits ? 'ALL' : user.eselonScope,
+                totalRecords,
+                totalInformasi,
+                totalPengaduan,
+                totalDone,
+                totalPending,
+                totalManusia,
+                totalBot,
+                archiveDates,
+                availableDates,
+                records: records.map((r, i) => ({
+                    no: i + 1,
+                    idTracking: r.trackingId || '-',
+                    waktu: r.waktu || '-',
+                    nama: r.nama || '-',
+                    instansi: r.instansi || 'Perseorangan',
+                    pertanyaan: r.pertanyaan || '-',
+                    eselon: normalizeEselonScope(r.eselon),
+                    status: (r.status || '').toLowerCase() === 'pending' ? 'Dalam Proses' : 'Selesai',
+                    verifikator: r.sumberJawaban === 'MANUSIA' ? 'Petugas PPID' : 'Bot AI PPID'
+                }))
+            }));
+        } catch (err) {
+            console.error('[REKAP-SUMMARY] Error get summary:', err);
             res.writeHead(500, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, message: err.message }));
         }
@@ -1044,7 +1615,12 @@ async function handleRequest(req, res) {
     // 15. HALAMAN UTAMA DASHBOARD WEB (GET / atau /dashboard)
     // ==========================================
     if (pathname === '/' || pathname === '/dashboard' || pathname === '/index.html') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Pragma': 'no-cache',
+            'Expires': '0'
+        });
         return res.end(getDashboardHtml());
     }
 
@@ -1838,23 +2414,19 @@ function getDashboardHtml() {
                 <form id="loginForm" onsubmit="handleLogin(event)">
                     <div class="form-group">
                         <label for="loginUsername">Nama Pengguna (Username)</label>
-                        <input type="text" id="loginUsername" class="form-control" placeholder="Contoh: admin_ppid atau pimpinan_kkp" required autocomplete="username">
+                        <input type="text" id="loginUsername" class="form-control" placeholder="Masukkan nama pengguna" required autocomplete="username">
                     </div>
                     <div class="form-group">
                         <label for="loginPassword">Kata Sandi (Password)</label>
-                        <input type="password" id="loginPassword" class="form-control" placeholder="Masukkan password Anda" required autocomplete="current-password">
+                        <div style="position:relative;">
+                            <input type="password" id="loginPassword" class="form-control" style="padding-right:2.8rem;" placeholder="Masukkan kata sandi" required autocomplete="current-password">
+                            <button type="button" id="togglePasswordBtn" onclick="toggleLoginPasswordVisibility()" title="Tampilkan / Sembunyikan Kata Sandi" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; cursor:pointer; font-size:1.05rem; color:var(--slate-600); padding:4px;">👁️</button>
+                        </div>
                     </div>
                     <button type="submit" class="login-btn" id="loginSubmitBtn">
                         🔐 Masuk ke Sistem
                     </button>
                 </form>
-
-                <div class="login-hint">
-                    <strong>Informasi Akses Dinas PPID & Pusdatin:</strong><br>
-                    • Administrator: <code>admin_ppid</code> / <code>PpidKKP2026!</code><br>
-                    • Pimpinan Eselon: <code>pimpinan_kkp</code> / <code>BahariMaju2026!</code><br>
-                    • Tim Pusdatin: <code>pusdatin_kkp</code> / <code>PusdatinSecure2026!</code>
-                </div>
             </div>
         </div>
     </div>
@@ -1904,6 +2476,7 @@ function getDashboardHtml() {
         <main>
             <!-- ================= TAB 1: FAQ KNOWLEDGE BASE ================= -->
             <div id="faqTab" class="tab-content active">
+                <div id="eselonScopeBanner" style="display:none; margin-bottom:1rem; padding:0.85rem 1.15rem; border-radius:12px; background:#EFF6FF; border:1px solid #BFDBFE; color:#1E3A8A; font-size:0.88rem; line-height:1.45;"></div>
                 <div class="metrics-grid">
                     <div class="metric-card">
                         <div class="metric-info">
@@ -1936,13 +2509,15 @@ function getDashboardHtml() {
                     <div class="action-buttons">
                         <select id="eselonFilter" class="form-control" style="width: auto; padding: 0.65rem 0.9rem;" onchange="filterFaq()">
                             <option value="">Semua Unit Eselon I</option>
-                            <option value="Setjen">Sekretariat Jenderal</option>
-                            <option value="DJPT">Ditjen Perikanan Tangkap</option>
-                            <option value="DJPB">Ditjen Perikanan Budidaya</option>
+                            <option value="Setjen / PPID">Setjen / PPID</option>
+                            <option value="DJPT">Ditjen Perikanan Tangkap (DJPT)</option>
+                            <option value="DJPB">Ditjen Perikanan Budidaya (DJPB)</option>
                             <option value="PSDKP">Ditjen PSDKP (Pengawasan)</option>
                             <option value="PKRL">Ditjen PKRL (Ruang Laut)</option>
                             <option value="PDSPKP">Ditjen PDSPKP (Penguatan Daya Saing)</option>
-                            <option value="BPPSDM">BPPSDM KP (Pendidikan & Riset)</option>
+                            <option value="BPPSDM">BPPSDM KP (Pendidikan & Pelatihan)</option>
+                            <option value="BPPMHKP">BPPMHKP (Pengendalian Mutu)</option>
+                            <option value="Itjen">Inspektorat Jenderal (Itjen)</option>
                         </select>
                         <button class="btn-primary" onclick="openAddModal()">➕ Tambah FAQ</button>
                         <button class="btn-upload" onclick="openUploadModal()">📤 Import File</button>
@@ -1973,10 +2548,11 @@ function getDashboardHtml() {
 
             <!-- ================= TAB 2: LIVE CHAT MONITOR (ESELON) ================= -->
             <div id="liveTab" class="tab-content">
+                <div id="liveMonitorScopeBanner" style="display:none; margin-bottom:1rem; padding:0.8rem 1.1rem; border-radius:12px; background:#EFF6FF; border:1px solid #BFDBFE; color:#1E3A8A; font-size:0.86rem; line-height:1.45;"></div>
                 <div class="metrics-grid">
                     <div class="metric-card">
                         <div class="metric-info">
-                            <h3>Total Sesi Hari Ini</h3>
+                            <h3 id="metricLiveTotalLabel">Total Sesi Hari Ini</h3>
                             <div class="value" id="metricLiveTotal">0</div>
                         </div>
                         <div class="metric-icon">👥</div>
@@ -2010,6 +2586,22 @@ function getDashboardHtml() {
                         <input type="text" id="liveSearchInput" placeholder="Cari nama pemohon, instansi, No HP, atau ID Tracking..." oninput="renderLiveSessions()">
                     </div>
                     <div class="action-buttons">
+                        <select id="liveEselonFilter" class="form-control" style="width:auto; padding:0.65rem 0.9rem; font-weight:600;" onchange="loadLiveSessions(true)">
+                            <option value="ALL">🏛️ Semua Unit Eselon I</option>
+                            <option value="Setjen / PPID">Setjen / PPID</option>
+                            <option value="DJPT">Ditjen Perikanan Tangkap (DJPT)</option>
+                            <option value="DJPB">Ditjen Perikanan Budidaya (DJPB)</option>
+                            <option value="PSDKP">Ditjen PSDKP (Pengawasan)</option>
+                            <option value="PKRL">Ditjen PKRL (Ruang Laut)</option>
+                            <option value="PDSPKP">Ditjen PDSPKP (Penguatan Daya Saing)</option>
+                            <option value="BPPSDM">BPPSDM KP (Pendidikan & Pelatihan)</option>
+                            <option value="BPPMHKP">BPPMHKP (Pengendalian Mutu)</option>
+                            <option value="Itjen">Inspektorat Jenderal (Itjen)</option>
+                        </select>
+                        <select id="liveDateFilter" class="form-control" style="width:auto; padding:0.65rem 0.9rem; font-weight:600;" onchange="onLiveDateFilterChange()">
+                            <option value="today">📅 Hari Ini</option>
+                            <option value="all">📚 Semua Riwayat (Seluruh Hari)</option>
+                        </select>
                         <select id="liveStatusFilter" class="form-control" style="width:auto; padding:0.65rem 0.9rem;" onchange="renderLiveSessions()">
                             <option value="">Semua Status Sesi</option>
                             <option value="Live Chat Petugas">🟢 Sedang Terhubung Petugas</option>
@@ -2035,21 +2627,95 @@ function getDashboardHtml() {
             <!-- ================= TAB 3: REKAPITULASI HARIAN ================= -->
             <div id="rekapTab" class="tab-content">
                 <div class="table-card" style="padding: 1.5rem;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1.5rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1.5rem; flex-wrap:wrap; gap:1rem;">
                         <div>
                             <h2 style="font-size:1.25rem; color:var(--navy-dark); font-weight:700;">Rekapitulasi Permohonan Informasi & Pengaduan</h2>
-                            <p style="font-size:0.85rem; color:var(--slate-600); margin-top:2px;">Format resmi 13 kolom register dinas KKP terintegrasi file Excel</p>
+                            <p style="font-size:0.85rem; color:var(--slate-600); margin-top:2px;">Format resmi 13 kolom register dinas KKP terintegrasi file Excel & CSV</p>
                         </div>
-                        <button class="btn-export" onclick="window.location.href='/api/faq/export-excel'">📥 Unduh Berkas Excel (.xlsx)</button>
+                        <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+                            <select id="rekapEselonFilter" class="form-control" style="width:auto; padding:0.55rem 0.85rem; font-weight:600;" onchange="loadRekapSummary()">
+                                <option value="ALL">🏛️ Semua Unit Eselon I</option>
+                                <option value="Setjen / PPID">Setjen / PPID</option>
+                                <option value="DJPT">Ditjen Perikanan Tangkap (DJPT)</option>
+                                <option value="DJPB">Ditjen Perikanan Budidaya (DJPB)</option>
+                                <option value="PSDKP">Ditjen PSDKP (Pengawasan)</option>
+                                <option value="PKRL">Ditjen PKRL (Ruang Laut)</option>
+                                <option value="PDSPKP">Ditjen PDSPKP (Penguatan Daya Saing)</option>
+                                <option value="BPPSDM">BPPSDM KP (Pendidikan & Pelatihan)</option>
+                                <option value="BPPMHKP">BPPMHKP (Pengendalian Mutu)</option>
+                                <option value="Itjen">Inspektorat Jenderal (Itjen)</option>
+                            </select>
+                            <select id="rekapDateFilter" class="form-control" style="width:auto; padding:0.55rem 0.85rem; font-weight:600;" onchange="loadRekapSummary()">
+                                <option value="today">📅 Hari Ini</option>
+                            </select>
+                            <button class="btn-export" onclick="downloadRekapExcel()" title="Unduh Berkas Excel Rekap Harian 13 Kolom">📥 Unduh Berkas Excel (.xlsx)</button>
+                            <button class="btn-secondary" onclick="downloadRekapCsv()" style="padding:0.6rem 1rem; font-weight:600; border-radius:8px; cursor:pointer;" title="Unduh Berkas CSV Rekap Harian">📄 Unduh CSV (.csv)</button>
+                        </div>
                     </div>
 
-                    <div style="background:var(--slate-50); border:1px solid var(--slate-200); border-radius:12px; padding:1.25rem; line-height:1.6;">
+                    <!-- Ringkasan Statistik Rekap Harian -->
+                    <div class="metrics-grid" style="margin-bottom:1.5rem;">
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3 id="rekapMetricTotalLabel">Total Sesi Masuk Hari Ini</h3>
+                                <div class="value" id="rekapMetricTotal" style="color:var(--blue-kkp);">0</div>
+                            </div>
+                            <div class="metric-icon">📑</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3>Kategori Informasi Publik</h3>
+                                <div class="value" id="rekapMetricInfo" style="color:var(--emerald);">0</div>
+                            </div>
+                            <div class="metric-icon">ℹ️</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3>Kategori Pengaduan Masuk</h3>
+                                <div class="value" id="rekapMetricAduan" style="color:var(--amber);">0</div>
+                            </div>
+                            <div class="metric-icon">📢</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="metric-info">
+                                <h3>Status Selesai / Ditutup</h3>
+                                <div class="value" id="rekapMetricDone" style="color:var(--indigo);">0</div>
+                            </div>
+                            <div class="metric-icon">✅</div>
+                        </div>
+                    </div>
+
+                    <div style="background:var(--slate-50); border:1px solid var(--slate-200); border-radius:12px; padding:1.25rem; line-height:1.6; margin-bottom:1.5rem;">
                         <h4 style="font-size:0.95rem; font-weight:700; color:var(--navy-dark); margin-bottom:0.5rem;">ℹ️ Informasi Format Register Dinas:</h4>
                         <p style="font-size:0.88rem; color:var(--slate-700);">
                             Sesuai standar operasional PPID KKP, file rekap harian secara otomatis diekspor setiap sore (pukul 16.00 WIB) ke folder <code>rekap_export/</code> dengan 13 kolom resmi:
                             <br>
                             <em>1. No | 2. ID Tracking | 3. Jenis Pengaduan | 4. Sumber Pengaduan | 5. Tanggal Diterima | 6. Kategori Pengaduan | 7. Uraian | 8. Data Pelapor | 9. Penanganan Verifikator | 10. Penanganan Penelaah | 11. Tindaklanjut Uraian | 12. Status | 13. Catatan</em>
                         </p>
+                    </div>
+
+                    <!-- Tabel Pratinjau Rekap Harian Hari Ini -->
+                    <div style="overflow-x:auto;">
+                        <table class="faq-table" style="font-size:0.85rem;">
+                            <thead>
+                                <tr>
+                                    <th style="width:40px;">No</th>
+                                    <th>ID Tracking</th>
+                                    <th>Waktu Diterima</th>
+                                    <th>Nama Pemohon</th>
+                                    <th>Instansi / Perusahaan</th>
+                                    <th>Uraian Pertanyaan</th>
+                                    <th>Eselon</th>
+                                    <th>Penanganan</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="rekapTableBody">
+                                <tr>
+                                    <td colspan="9" style="text-align:center; padding:2rem; color:var(--slate-400);">Memuat data rekap harian...</td>
+                                </tr>
+                            </tbody>
+                        </table>
                     </div>
                 </div>
             </div>
@@ -2116,13 +2782,16 @@ function getDashboardHtml() {
                     <label>Unit Eselon I Pembina</label>
                     <select id="modalEselon" class="form-control">
                         <option value="Setjen / PPID">Setjen / PPID</option>
-                        <option value="DJPB">Ditjen Perikanan Budidaya (DJPB)</option>
                         <option value="DJPT">Ditjen Perikanan Tangkap (DJPT)</option>
+                        <option value="DJPB">Ditjen Perikanan Budidaya (DJPB)</option>
                         <option value="PSDKP">Ditjen Pengawasan (PSDKP)</option>
                         <option value="PKRL">Ditjen Ruang Laut (PKRL)</option>
                         <option value="PDSPKP">Ditjen Penguatan Daya Saing (PDSPKP)</option>
                         <option value="BPPSDM">BPPSDM KP (Pendidikan & Pelatihan)</option>
+                        <option value="BPPMHKP">BPPMHKP (Pengendalian Mutu)</option>
+                        <option value="Itjen">Inspektorat Jenderal (Itjen)</option>
                     </select>
+                    <div id="modalEselonLockHint" style="display:none; font-size:0.78rem; color:#0369A1; margin-top:4px;"></div>
                 </div>
                 <div class="form-group">
                     <label>Jawaban Resmi Bot WhatsApp <span style="color:var(--red);">*</span></label>
@@ -2144,6 +2813,7 @@ function getDashboardHtml() {
                 <button class="btn-close" onclick="closeUploadModal()">&times;</button>
             </div>
             <div class="modal-body">
+                <div id="uploadScopeNotice" style="display:none; margin-bottom:1rem; padding:0.8rem 1rem; border-radius:10px; background:#FEF3C7; border:1px solid #FDE68A; color:#92400E; font-size:0.83rem; line-height:1.45;"></div>
                 <div class="form-group">
                     <label>Pilih File Excel (.xlsx) atau JSON (.json)</label>
                     <input type="file" id="fileUploadInput" class="form-control" accept=".xlsx,.xls,.json">
@@ -2152,7 +2822,7 @@ function getDashboardHtml() {
                     <label>Metode Penggabungan Database</label>
                     <select id="uploadModeSelect" class="form-control">
                         <option value="append">Gabungkan (Append) - Pertahankan data lama</option>
-                        <option value="replace">Timpa Penuh (Replace) - Ganti seluruh database</option>
+                        <option id="uploadModeReplaceOpt" value="replace">Timpa Penuh (Replace) - Ganti seluruh database</option>
                     </select>
                 </div>
                 <div style="background:var(--slate-100); border-radius:10px; padding:1rem; font-size:0.85rem; color:var(--slate-700); line-height:1.5;">
@@ -2208,6 +2878,8 @@ function getDashboardHtml() {
         let liveSessionsData = [];
         let liveRefreshTimer = null;
         let activeTranscriptPhone = null;
+        let activeTranscriptSessionId = null;
+        let activeTranscriptDate = null;
 
         // Inisialisasi Saat Halaman Dimuat
         document.addEventListener('DOMContentLoaded', () => {
@@ -2244,26 +2916,115 @@ function getDashboardHtml() {
 
             if (currentUserProfile) {
                 document.getElementById('headerUserDisplayName').innerText = currentUserProfile.displayName || currentUserProfile.username;
-                document.getElementById('headerUserRoleBadge').innerText = currentUserProfile.role.toUpperCase();
 
-                // RBAC UI: Jika peran pimpinan (hanya pantau), sembunyikan tombol mutasi data FAQ
+                const isFull = Boolean(currentUserProfile.isFullAccess || currentUserProfile.role === 'pusdatin');
                 const isReadOnly = currentUserProfile.role === 'pimpinan';
+                const userScope = currentUserProfile.eselonScope || 'ALL';
+
+                const roleBadgeEl = document.getElementById('headerUserRoleBadge');
+                if (roleBadgeEl) {
+                    if (isFull) {
+                        roleBadgeEl.innerText = 'FULL ACCESS (PUSDATIN)';
+                    } else if (isReadOnly) {
+                        roleBadgeEl.innerText = 'PANTAU (READ-ONLY)';
+                    } else {
+                        roleBadgeEl.innerText = 'UNIT: ' + userScope;
+                    }
+                }
+
+                // RBAC UI: Tombol mutasi data FAQ disembunyikan untuk pimpinan (Read-Only)
                 const addBtn = document.querySelector('button[onclick="openAddModal()"]');
                 const uploadBtn = document.querySelector('button[onclick="openUploadModal()"]');
                 if (addBtn) addBtn.style.display = isReadOnly ? 'none' : 'inline-flex';
                 if (uploadBtn) uploadBtn.style.display = isReadOnly ? 'none' : 'inline-flex';
+
+                // Tab Keamanan & Sesi (Pusdatin) HANYA untuk akun Full Access Pusdatin
+                const tabBtnSecurity = document.getElementById('tabBtnSecurity');
+                if (tabBtnSecurity) {
+                    tabBtnSecurity.style.display = isFull ? 'inline-flex' : 'none';
+                }
+
+                // Banner penjelasan cakupan hak akses unit Eselon I
+                const scopeBanner = document.getElementById('eselonScopeBanner');
+                if (scopeBanner) {
+                    if (isFull) {
+                        scopeBanner.style.display = 'block';
+                        scopeBanner.style.background = '#ECFDF5';
+                        scopeBanner.style.borderColor = '#A7F3D0';
+                        scopeBanner.style.color = '#065F46';
+                        scopeBanner.innerHTML = '🛡️ <strong>Hak Akses Penuh (PUSDATIN KKP):</strong> Anda memiliki wewenang penuh untuk menambah, mengedit, menghapus, dan mengimpor database FAQ untuk <strong>seluruh Unit Eselon I</strong>.';
+                    } else if (currentUserProfile.role === 'eselon_admin') {
+                        scopeBanner.style.display = 'block';
+                        scopeBanner.style.background = '#EFF6FF';
+                        scopeBanner.style.borderColor = '#BFDBFE';
+                        scopeBanner.style.color = '#1E3A8A';
+                        scopeBanner.innerHTML = '🔒 <strong>Akses Terbatas Unit Eselon I (' + escapeHtml(userScope) + '):</strong> Anda hanya dapat menambah, mengedit, menghapus, dan mengunggah FAQ milik unit <strong>' + escapeHtml(userScope) + '</strong>. FAQ milik unit Eselon lain bersifat baca saja (terkunci).';
+                    } else {
+                        scopeBanner.style.display = 'block';
+                        scopeBanner.style.background = '#F8FAFC';
+                        scopeBanner.style.borderColor = '#CBD5E1';
+                        scopeBanner.style.color = '#334155';
+                        scopeBanner.innerHTML = '👁️ <strong>Mode Pantau Pimpinan (Read-Only):</strong> Anda dapat memantau seluruh FAQ, Live Chat, Transkrip, dan Rekapitulasi Harian tanpa mengubah data FAQ.';
+                    }
+                }
+                // Konfigurasi filter & kunci pantau Live Chat + Rekapitulasi per Unit Eselon I
+                const canMonAll = Boolean(currentUserProfile.canMonitorAll || isFull || isReadOnly || userScope === 'Setjen / PPID');
+                const liveEselonSel = document.getElementById('liveEselonFilter');
+                const rekapEselonSel = document.getElementById('rekapEselonFilter');
+                const liveScopeBanner = document.getElementById('liveMonitorScopeBanner');
+
+                if (liveEselonSel) {
+                    if (canMonAll) {
+                        liveEselonSel.disabled = false;
+                        liveEselonSel.value = 'ALL';
+                    } else {
+                        liveEselonSel.value = userScope;
+                        liveEselonSel.disabled = true;
+                    }
+                }
+                if (rekapEselonSel) {
+                    if (canMonAll) {
+                        rekapEselonSel.disabled = false;
+                        rekapEselonSel.value = 'ALL';
+                    } else {
+                        rekapEselonSel.value = userScope;
+                        rekapEselonSel.disabled = true;
+                    }
+                }
+                if (liveScopeBanner) {
+                    if (!canMonAll) {
+                        liveScopeBanner.style.display = 'block';
+                        liveScopeBanner.innerHTML = '🔒 <strong>Privasi & Isolasi Data Unit (' + escapeHtml(userScope) + '):</strong> Sesuai UU PDP dan kerahasiaan layanan pengaduan, tampilan <em>Pantau Live Chat</em>, <em>Transkrip</em>, dan <em>Rekapitulasi Harian</em> dikunci khusus untuk permohonan yang masuk kategori unit <strong>' + escapeHtml(userScope) + '</strong>.';
+                    } else {
+                        liveScopeBanner.style.display = 'none';
+                    }
+                }
             }
 
             // Muat data awal
             loadSystemStatus();
             loadFaqList();
             loadLiveSessions();
+            loadRekapSummary();
 
             // Atur timer auto-refresh live chat jika aktif
             toggleAutoRefresh(true);
         }
 
         // 2. HANDLER LOGIN & LOGOUT
+        function toggleLoginPasswordVisibility() {
+            const pwdInput = document.getElementById('loginPassword');
+            const btn = document.getElementById('togglePasswordBtn');
+            if (!pwdInput) return;
+            if (pwdInput.type === 'password') {
+                pwdInput.type = 'text';
+                if (btn) btn.innerText = '🙈';
+            } else {
+                pwdInput.type = 'password';
+                if (btn) btn.innerText = '👁️';
+            }
+        }
+
         async function handleLogin(e) {
             e.preventDefault();
             const usernameInput = document.getElementById('loginUsername').value.trim();
@@ -2330,7 +3091,10 @@ function getDashboardHtml() {
                 document.getElementById('tabBtnLive').classList.add('active');
                 loadLiveSessions(true);
             }
-            if (tabId === 'rekapTab') document.getElementById('tabBtnRekap').classList.add('active');
+            if (tabId === 'rekapTab') {
+                document.getElementById('tabBtnRekap').classList.add('active');
+                loadRekapSummary();
+            }
             if (tabId === 'securityTab') document.getElementById('tabBtnSecurity').classList.add('active');
         }
 
@@ -2354,9 +3118,49 @@ function getDashboardHtml() {
         }
 
         // 5. LIVE CHAT MONITORING (ESELON)
+        function onLiveDateFilterChange() {
+            loadLiveSessions(true);
+        }
+
+        function searchInAllHistory() {
+            const dateSelect = document.getElementById('liveDateFilter');
+            if (dateSelect) {
+                dateSelect.value = 'all';
+            }
+            loadLiveSessions(true);
+        }
+
+        function populateLiveDateOptions(availableDates, selectedValue) {
+            const dateSelect = document.getElementById('liveDateFilter');
+            if (!dateSelect || !Array.isArray(availableDates)) return;
+
+            const currentVal = selectedValue || dateSelect.value || 'today';
+            const totalAll = availableDates.reduce((acc, d) => acc + (d.count || 0), 0);
+            const todayItem = availableDates.find(d => d.isToday);
+
+            let html = '<option value="today">📅 Hari Ini' + (todayItem ? ' (' + escapeHtml(todayItem.date) + ' • ' + todayItem.count + ' sesi)' : '') + '</option>';
+            html += '<option value="all">📚 Semua Riwayat (' + totalAll + ' sesi)</option>';
+
+            availableDates.filter(d => !d.isToday).forEach(d => {
+                html += '<option value="' + escapeHtml(d.date) + '">🗓️ ' + escapeHtml(d.date) + ' (' + d.count + ' sesi)</option>';
+            });
+
+            if (dateSelect.dataset.signature !== html) {
+                dateSelect.innerHTML = html;
+                dateSelect.dataset.signature = html;
+            }
+            dateSelect.value = currentVal;
+        }
+
         async function loadLiveSessions(isManual = false) {
             try {
-                const res = await fetch('/api/livechat/sessions', {
+                const dateSelect = document.getElementById('liveDateFilter');
+                const eselonSelect = document.getElementById('liveEselonFilter');
+                const selectedFilter = dateSelect ? (dateSelect.value || 'today') : 'today';
+                const selectedEselon = eselonSelect ? (eselonSelect.value || 'ALL') : 'ALL';
+                const queryUrl = '/api/livechat/sessions?date=' + encodeURIComponent(selectedFilter) +
+                    (selectedEselon && selectedEselon !== 'ALL' ? '&eselon=' + encodeURIComponent(selectedEselon) : '');
+                const res = await fetch(queryUrl, {
                     headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
                 });
                 if (res.status === 401) return showLoginView();
@@ -2364,6 +3168,19 @@ function getDashboardHtml() {
                 const data = await res.json();
                 if (data.success) {
                     liveSessionsData = data.data || [];
+                    populateLiveDateOptions(data.availableDates || [], selectedFilter);
+
+                    const totalLabelEl = document.getElementById('metricLiveTotalLabel');
+                    if (totalLabelEl) {
+                        if (selectedFilter === 'all') {
+                            totalLabelEl.innerText = 'Total Sesi (Semua Riwayat)';
+                        } else if (selectedFilter === 'today' || selectedFilter === data.date) {
+                            totalLabelEl.innerText = 'Total Sesi Hari Ini';
+                        } else {
+                            totalLabelEl.innerText = 'Total Sesi (' + selectedFilter + ')';
+                        }
+                    }
+
                     document.getElementById('metricLiveTotal').innerText = data.summary.total || 0;
                     document.getElementById('metricLiveActive').innerText = data.summary.liveCsCount || 0;
                     document.getElementById('metricLivePending').innerText = data.summary.pendingCount || 0;
@@ -2378,7 +3195,7 @@ function getDashboardHtml() {
 
                     // Jika transkrip sedang terbuka, perbarui transkrip secara otomatis
                     if (activeTranscriptPhone) {
-                        loadTranscript(activeTranscriptPhone, false);
+                        loadTranscript(activeTranscriptPhone, false, activeTranscriptSessionId, activeTranscriptDate);
                     }
                 }
             } catch (e) {
@@ -2390,6 +3207,8 @@ function getDashboardHtml() {
             const container = document.getElementById('liveSessionsContainer');
             const search = (document.getElementById('liveSearchInput').value || '').toLowerCase().trim();
             const filter = document.getElementById('liveStatusFilter').value;
+            const dateFilterEl = document.getElementById('liveDateFilter');
+            const selectedDateVal = dateFilterEl ? (dateFilterEl.value || 'today') : 'today';
 
             let filtered = liveSessionsData;
             if (filter) {
@@ -2401,13 +3220,22 @@ function getDashboardHtml() {
                     (s.instansi && s.instansi.toLowerCase().includes(search)) ||
                     (s.phone && s.phone.includes(search)) ||
                     (s.trackingId && s.trackingId.toLowerCase().includes(search)) ||
-                    (s.pertanyaan && s.pertanyaan.toLowerCase().includes(search))
+                    (s.pertanyaan && s.pertanyaan.toLowerCase().includes(search)) ||
+                    (s.sessionDate && s.sessionDate.includes(search))
                 );
             }
 
             if (filtered.length === 0) {
+                let extraHint = '';
+                if (search && selectedDateVal !== 'all') {
+                    extraHint = '<div style="margin-top:0.85rem;">' +
+                        '<p style="font-size:0.85rem; color:var(--slate-500); margin-bottom:0.65rem;">Data mungkin berada pada riwayat hari-hari sebelumnya.</p>' +
+                        '<button class="btn-primary" style="padding:0.45rem 0.95rem; font-size:0.85rem;" onclick="searchInAllHistory()">📚 Cari "' + escapeHtml(search) + '" di Semua Riwayat</button>' +
+                    '</div>';
+                }
                 container.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:3rem; background:white; border-radius:14px; border:1px solid var(--slate-200); color:var(--slate-600);">' +
                     '📭 Belum ada sesi percakapan pemohon yang sesuai kriteria filter saat ini.' +
+                    extraHint +
                 '</div>';
                 return;
             }
@@ -2428,14 +3256,16 @@ function getDashboardHtml() {
                     badgeClass += ' done';
                 }
 
-                const waDirectLink = s.cleanPhone ? 'https://wa.me/' + s.cleanPhone : '#';
+                const safePhone = String(s.cleanPhone || '').replace(/'/g, '');
+                const safeId = String(s.id || '').replace(/'/g, '');
+                const safeDate = String(s.sessionDate || '').replace(/'/g, '');
 
                 return '<div class="' + cardClass + '">' +
                     '<div>' +
                         '<div class="session-header">' +
                             '<div>' +
                                 '<div class="session-user-name">👤 ' + escapeHtml(s.nama) + '</div>' +
-                                '<div class="session-org">🏢 ' + escapeHtml(s.instansi) + '</div>' +
+                                '<div class="session-org">🏢 ' + escapeHtml(s.instansi) + ' &nbsp;•&nbsp; <span class="eselon-pill" style="font-size:0.72rem; padding:1px 7px;">🏛️ ' + escapeHtml(s.eselon || 'Setjen / PPID') + '</span></div>' +
                             '</div>' +
                             '<span class="' + badgeClass + '">' + s.status + '</span>' +
                         '</div>' +
@@ -2449,7 +3279,7 @@ function getDashboardHtml() {
                             '<span>🆔 ' + escapeHtml(s.trackingId) + '</span><br>' +
                             '<span>🕒 ' + escapeHtml(s.waktu) + '</span>' +
                         '</div>' +
-                        '<button class="btn-primary" style="padding:0.4rem 0.8rem; font-size:0.8rem;" onclick="openTranscriptModal(\\'' + s.cleanPhone + '\\')">' +
+                        '<button class="btn-primary" style="padding:0.4rem 0.8rem; font-size:0.8rem;" onclick="openTranscriptModal(\\'' + safePhone + '\\', \\'' + safeId + '\\', \\'' + safeDate + '\\')">' +
                             '👁️ Transkrip' +
                         '</button>' +
                     '</div>' +
@@ -2467,18 +3297,22 @@ function getDashboardHtml() {
         }
 
         // 6. TRANSKRIP OBROLAN MODAL
-        async function openTranscriptModal(phone) {
+        async function openTranscriptModal(phone, sessionId = '', sessionDate = '') {
             activeTranscriptPhone = phone;
+            activeTranscriptSessionId = sessionId || '';
+            activeTranscriptDate = sessionDate || '';
             document.getElementById('transcriptModal').style.display = 'flex';
-            loadTranscript(phone, true);
+            loadTranscript(phone, true, activeTranscriptSessionId, activeTranscriptDate);
         }
 
         function closeTranscriptModal() {
             activeTranscriptPhone = null;
+            activeTranscriptSessionId = null;
+            activeTranscriptDate = null;
             document.getElementById('transcriptModal').style.display = 'none';
         }
 
-        async function loadTranscript(phone, showLoading = true) {
+        async function loadTranscript(phone, showLoading = true, sessionId = '', sessionDate = '') {
             const chatBox = document.getElementById('transcriptChatContainer');
             const cardBox = document.getElementById('transcriptApplicantCard');
             if (showLoading) {
@@ -2486,7 +3320,10 @@ function getDashboardHtml() {
             }
 
             try {
-                const res = await fetch('/api/livechat/transcript?phone=' + phone, {
+                let url = '/api/livechat/transcript?phone=' + encodeURIComponent(phone || '');
+                if (sessionId) url += '&sessionId=' + encodeURIComponent(sessionId);
+                if (sessionDate) url += '&date=' + encodeURIComponent(sessionDate);
+                const res = await fetch(url, {
                     headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
                 });
                 const data = await res.json();
@@ -2569,18 +3406,25 @@ function getDashboardHtml() {
             }
 
             const isReadOnly = currentUserProfile && currentUserProfile.role === 'pimpinan';
+            const isFull = currentUserProfile && (currentUserProfile.isFullAccess || currentUserProfile.role === 'pusdatin');
 
             tbody.innerHTML = filtered.map((item, idx) => {
                 const kwTags = Array.isArray(item.keywords) 
                     ? item.keywords.map(k => '<span class="keyword-tag">' + escapeHtml(k) + '</span>').join('')
                     : '<span class="keyword-tag">' + escapeHtml(item.keywords || '') + '</span>';
 
-                const realIndex = allFaqData.indexOf(item);
+                const realIndex = item._index !== undefined ? item._index : allFaqData.indexOf(item);
+                const canEditItem = isFull || Boolean(item.canEdit);
 
-                const actionButtons = isReadOnly
-                    ? '<span style="color:var(--slate-400); font-size:0.75rem; font-weight:600; padding:0.25rem 0.5rem; background:var(--slate-100); border-radius:4px;">👁️ Pantau</span>'
-                    : '<button class="btn-secondary" style="padding:0.35rem 0.65rem; margin-right:4px;" onclick="openEditModal(' + realIndex + ')" title="Edit FAQ">✏️</button>' +
-                      '<button class="btn-secondary" style="padding:0.35rem 0.65rem; color:var(--red);" onclick="deleteFaq(' + realIndex + ')" title="Hapus FAQ">🗑️</button>';
+                let actionButtons;
+                if (isReadOnly) {
+                    actionButtons = '<span style="color:var(--slate-400); font-size:0.75rem; font-weight:600; padding:0.25rem 0.5rem; background:var(--slate-100); border-radius:4px;">👁️ Pantau</span>';
+                } else if (!canEditItem) {
+                    actionButtons = '<span style="color:#64748B; font-size:0.74rem; font-weight:600; padding:0.25rem 0.55rem; background:#F1F5F9; border:1px solid #E2E8F0; border-radius:6px;" title="Hanya admin unit ini atau Pusdatin yang dapat mengubah">🔒 Unit Lain</span>';
+                } else {
+                    actionButtons = '<button class="btn-secondary" style="padding:0.35rem 0.65rem; margin-right:4px;" onclick="openEditModal(' + realIndex + ')" title="Edit FAQ">✏️</button>' +
+                        '<button class="btn-secondary" style="padding:0.35rem 0.65rem; color:var(--red);" onclick="deleteFaq(' + realIndex + ')" title="Hapus FAQ">🗑️</button>';
+                }
 
                 return '<tr>' +
                     '<td style="text-align:center; font-weight:700; color:var(--slate-600);">' + (idx + 1) + '</td>' +
@@ -2593,25 +3437,49 @@ function getDashboardHtml() {
             }).join('');
         }
 
+        function applyModalEselonLock(defaultValue) {
+            const sel = document.getElementById('modalEselon');
+            const hint = document.getElementById('modalEselonLockHint');
+            const isFull = currentUserProfile && (currentUserProfile.isFullAccess || currentUserProfile.role === 'pusdatin');
+            if (!isFull && currentUserProfile && currentUserProfile.eselonScope && currentUserProfile.eselonScope !== 'ALL') {
+                sel.value = currentUserProfile.eselonScope;
+                sel.disabled = true;
+                if (hint) {
+                    hint.style.display = 'block';
+                    hint.innerText = '🔒 Terkunci otomatis ke unit Anda: ' + currentUserProfile.eselonScope;
+                }
+            } else {
+                sel.disabled = false;
+                sel.value = defaultValue || 'Setjen / PPID';
+                if (hint) hint.style.display = 'none';
+            }
+        }
+
         function openAddModal() {
             document.getElementById('modalTitle').innerText = 'Tambah FAQ Baru';
             document.getElementById('editIndex').value = '-1';
             document.getElementById('modalKeywords').value = '';
             document.getElementById('modalPertanyaan').value = '';
-            document.getElementById('modalEselon').value = 'Setjen / PPID';
+            applyModalEselonLock('Setjen / PPID');
             document.getElementById('modalAnswer').value = '';
             document.getElementById('faqModal').style.display = 'flex';
         }
 
         function openEditModal(index) {
-            const item = allFaqData[index];
+            const item = allFaqData.find(x => x._index === index) || allFaqData[index];
             if (!item) return;
+
+            const isFull = currentUserProfile && (currentUserProfile.isFullAccess || currentUserProfile.role === 'pusdatin');
+            if (!isFull && !item.canEdit) {
+                alert('Akses ditolak: Anda hanya dapat mengubah FAQ milik unit ' + (currentUserProfile ? currentUserProfile.eselonScope : '') + '.');
+                return;
+            }
 
             document.getElementById('modalTitle').innerText = 'Edit Data FAQ (#' + (index + 1) + ')';
             document.getElementById('editIndex').value = index;
             document.getElementById('modalKeywords').value = Array.isArray(item.keywords) ? item.keywords.join(', ') : (item.keywords || '');
             document.getElementById('modalPertanyaan').value = item.pertanyaan || item.topik || '';
-            document.getElementById('modalEselon').value = item.eselon || 'Setjen / PPID';
+            applyModalEselonLock(item.eselon || 'Setjen / PPID');
             document.getElementById('modalAnswer').value = item.answer || item.jawaban || '';
             document.getElementById('faqModal').style.display = 'flex';
         }
@@ -2661,7 +3529,8 @@ function getDashboardHtml() {
         }
 
         async function deleteFaq(index) {
-            const item = allFaqData[index];
+            const item = allFaqData.find(x => x._index === index) || allFaqData[index];
+            if (!item) return;
             if (!confirm('Apakah Anda yakin ingin menghapus FAQ ini?\\n\\n' + (item.pertanyaan || item.keywords))) return;
 
             try {
@@ -2685,6 +3554,24 @@ function getDashboardHtml() {
         // 8. UPLOAD / IMPORT FILE
         function openUploadModal() {
             document.getElementById('fileUploadInput').value = '';
+            const notice = document.getElementById('uploadScopeNotice');
+            const replaceOpt = document.getElementById('uploadModeReplaceOpt');
+            const isFull = currentUserProfile && (currentUserProfile.isFullAccess || currentUserProfile.role === 'pusdatin');
+
+            if (!isFull && currentUserProfile && currentUserProfile.eselonScope && currentUserProfile.eselonScope !== 'ALL') {
+                const scope = currentUserProfile.eselonScope;
+                if (notice) {
+                    notice.style.display = 'block';
+                    notice.innerHTML = '🔒 <strong>Batasan Unit (' + escapeHtml(scope) + '):</strong> File yang diunggah hanya boleh berisi FAQ untuk unit <strong>' + escapeHtml(scope) + '</strong> (atau kosongkan kolom Eselon agar terisi otomatis). Unggahan yang mencantumkan unit Eselon lain akan ditolak sistem.';
+                }
+                if (replaceOpt) {
+                    replaceOpt.innerText = 'Timpa Khusus Unit ' + scope + ' (Replace) - FAQ unit lain tetap aman';
+                }
+            } else {
+                if (notice) notice.style.display = 'none';
+                if (replaceOpt) replaceOpt.innerText = 'Timpa Penuh (Replace) - Ganti seluruh database';
+            }
+
             document.getElementById('uploadModal').style.display = 'flex';
         }
 
@@ -2738,6 +3625,120 @@ function getDashboardHtml() {
 
         function exportExcel() {
             window.location.href = '/api/faq/export-excel';
+        }
+
+        // ==========================================
+        // 📊 FUNGSI REKAPITULASI HARIAN
+        // ==========================================
+        function getSelectedRekapDate() {
+            const sel = document.getElementById('rekapDateFilter');
+            return sel ? (sel.value || 'today') : 'today';
+        }
+
+        function getSelectedRekapEselon() {
+            const sel = document.getElementById('rekapEselonFilter');
+            return sel ? (sel.value || 'ALL') : 'ALL';
+        }
+
+        function downloadRekapExcel() {
+            const params = [];
+            const selectedDate = getSelectedRekapDate();
+            const selectedEselon = getSelectedRekapEselon();
+            if (selectedDate && selectedDate !== 'today') params.push('date=' + encodeURIComponent(selectedDate));
+            if (selectedEselon && selectedEselon !== 'ALL') params.push('eselon=' + encodeURIComponent(selectedEselon));
+            if (currentAuthToken) params.push('token=' + encodeURIComponent(currentAuthToken));
+            window.location.href = '/api/rekap/export-excel' + (params.length ? '?' + params.join('&') : '');
+        }
+
+        function downloadRekapCsv() {
+            const params = [];
+            const selectedDate = getSelectedRekapDate();
+            const selectedEselon = getSelectedRekapEselon();
+            if (selectedDate && selectedDate !== 'today') params.push('date=' + encodeURIComponent(selectedDate));
+            if (selectedEselon && selectedEselon !== 'ALL') params.push('eselon=' + encodeURIComponent(selectedEselon));
+            if (currentAuthToken) params.push('token=' + encodeURIComponent(currentAuthToken));
+            window.location.href = '/api/rekap/export-csv' + (params.length ? '?' + params.join('&') : '');
+        }
+
+        function populateRekapDateOptions(availableDates, selectedValue) {
+            const sel = document.getElementById('rekapDateFilter');
+            if (!sel || !Array.isArray(availableDates)) return;
+
+            const currentVal = selectedValue || sel.value || 'today';
+            const todayItem = availableDates.find(d => d.isToday);
+            let html = '<option value="today">📅 Hari Ini' + (todayItem ? ' (' + escapeHtml(todayItem.date) + ' • ' + todayItem.count + ' sesi)' : '') + '</option>';
+            availableDates.filter(d => !d.isToday).forEach(d => {
+                html += '<option value="' + escapeHtml(d.date) + '">🗓️ ' + escapeHtml(d.date) + ' (' + d.count + ' sesi)</option>';
+            });
+
+            if (sel.dataset.signature !== html) {
+                sel.innerHTML = html;
+                sel.dataset.signature = html;
+            }
+            sel.value = currentVal;
+        }
+
+        async function loadRekapSummary() {
+            try {
+                const selectedDate = getSelectedRekapDate();
+                const selectedEselon = getSelectedRekapEselon();
+                const url = '/api/rekap/summary?date=' + encodeURIComponent(selectedDate) +
+                    (selectedEselon && selectedEselon !== 'ALL' ? '&eselon=' + encodeURIComponent(selectedEselon) : '');
+                const res = await fetch(url, {
+                    headers: currentAuthToken ? { 'Authorization': 'Bearer ' + currentAuthToken } : {}
+                });
+                if (res.status === 401) return;
+                const data = await res.json();
+                if (!data.success) return;
+
+                populateRekapDateOptions(data.availableDates || [], selectedDate);
+
+                const labelTotal = document.getElementById('rekapMetricTotalLabel');
+                if (labelTotal) {
+                    labelTotal.innerText = (selectedDate === 'today' || selectedDate === data.todayDate)
+                        ? 'Total Sesi Masuk Hari Ini'
+                        : 'Total Sesi (' + selectedDate + ')';
+                }
+
+                const mTotal = document.getElementById('rekapMetricTotal');
+                const mInfo = document.getElementById('rekapMetricInfo');
+                const mAduan = document.getElementById('rekapMetricAduan');
+                const mDone = document.getElementById('rekapMetricDone');
+                if (mTotal) mTotal.innerText = data.totalRecords || 0;
+                if (mInfo) mInfo.innerText = data.totalInformasi || 0;
+                if (mAduan) mAduan.innerText = data.totalPengaduan || 0;
+                if (mDone) mDone.innerText = data.totalDone || 0;
+
+                const tbody = document.getElementById('rekapTableBody');
+                if (!tbody) return;
+                if (!data.records || data.records.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:2rem; color:var(--slate-400);">Belum ada permohonan informasi/pengaduan yang tercatat pada tanggal ini.</td></tr>';
+                    return;
+                }
+
+                tbody.innerHTML = data.records.map(r => {
+                    const statusBadge = r.status === 'Selesai' 
+                        ? '<span class="badge" style="background:#dcfce7; color:#15803d; font-weight:700;">Selesai</span>'
+                        : '<span class="badge" style="background:#fef3c7; color:#b45309; font-weight:700;">Dalam Proses</span>';
+                    const verifBadge = r.verifikator === 'Petugas PPID'
+                        ? '<span class="badge" style="background:#e0f2fe; color:#0369a1;">👨‍💻 Petugas</span>'
+                        : '<span class="badge" style="background:#f1f5f9; color:#475569;">🤖 Bot AI</span>';
+
+                    return '<tr>' +
+                        '<td style="text-align:center;">' + r.no + '</td>' +
+                        '<td><code style="background:#f1f5f9; padding:2px 6px; border-radius:4px;">' + escapeHtml(r.idTracking) + '</code></td>' +
+                        '<td>' + escapeHtml(r.waktu) + '</td>' +
+                        '<td><strong>' + escapeHtml(r.nama) + '</strong></td>' +
+                        '<td>' + escapeHtml(r.instansi) + '</td>' +
+                        '<td style="max-width:280px; white-space:pre-wrap;">' + escapeHtml(r.pertanyaan) + '</td>' +
+                        '<td>' + escapeHtml(r.eselon) + '</td>' +
+                        '<td>' + verifBadge + '</td>' +
+                        '<td>' + statusBadge + '</td>' +
+                        '</tr>';
+                }).join('');
+            } catch (err) {
+                console.error('Gagal memuat ringkasan rekap harian:', err);
+            }
         }
 
         // Helper Utilities

@@ -104,7 +104,28 @@ ATURAN KOMUNIKASI (TANYA DETAIL DULU, BARU JAWAB DETAIL) & ALUR KERJA:
 15. ATURAN SATU DATA & PERMOHONAN DATA KKP:
    - Portal satudata.kkp.go.id TIDAK AKTIF / TIDAK ADA. DILARANG KERAS memberikan tautan satudata.kkp.go.id!
    - Seluruh data statistik, agregat, dan dokumen kelautan perikanan masuk ke dalam ranah *Permohonan Informasi Publik PPID KKP* (https://ppid.kkp.go.id).
-   - Jika pemohon menanyakan Satu Data KKP atau memerlukan data statistik/analisis yang tidak ada di database: JANGAN MENGARANG! Arahkan ke PPID dan alihkan langsung ke Petugas Layanan PPID KKP agar dibantu secara resmi.`
+   - Jika pemohon menanyakan Satu Data KKP atau memerlukan data statistik/analisis yang tidak ada di database: JANGAN MENGARANG! Arahkan ke PPID dan alihkan langsung ke Petugas Layanan PPID KKP agar dibantu secara resmi.
+
+16. DATA PIMPINAN, ESELON I & STRUKTUR RESMI KEMENTERIAN KELAUTAN DAN PERIKANAN (KKP):
+   - Menteri Kelautan dan Perikanan: Ir. Sakti Wahyu Trenggono, M.M.
+   - Wakil Menteri Kelautan dan Perikanan: Laksamana Madya TNI (Purn.) Didit Herdiawan Ashaf
+   - Sekretaris Jenderal (Setjen): Komjen Pol. Rudy Heriyanto Adi Nugroho
+   - Direktur Jenderal Pengawasan Sumber Daya Kelautan dan Perikanan (Ditjen PSDKP): Pung Nugroho Saksono, A.St., M.M. (biasa disapa Ipung Saksono)
+   - Direktur Jenderal Perikanan Tangkap (DJPT): Dr. Drs. Tb. Haeru Rahayu, A.Pi., M.Sc.
+   - Plt. Direktur Jenderal Perikanan Budi Daya (DJPB): Dr. Drs. Tb. Haeru Rahayu, A.Pi., M.Sc.
+   - Direktur Jenderal Pengelolaan Kelautan dan Ruang Laut (Ditjen PKRL): Irjen Pol. Victor Gustaaf Manoppo
+   - Direktur Jenderal Penguatan Daya Saing Produk Kelautan dan Perikanan (Ditjen PDSPKP): Dr. Drs. Budi Sulistiyo, M.Sc.
+   - Kepala Badan Penyuluhan dan Pengembangan SDM Kelautan dan Perikanan (BPPSDM KP): Dr. I Nyoman Radiarta, S.Pi., M.Sc.
+   - Kepala Badan Pengendalian dan Pengawasan Mutu Hasil Kelautan dan Perikanan (BPPMHKP): Dr. Ishartini
+   - Inspektur Jenderal (Itjen): Tornanda Syaifullah, S.E., M.M.
+   - Struktur Eselon II Ditjen PSDKP (terdiri dari 5 unit eselon II):
+     1. Sekretariat Direktorat Jenderal PSDKP
+     2. Direktorat Pengawasan Sumber Daya Kelautan
+     3. Direktorat Pengawasan Sumber Daya Perikanan
+     4. Direktorat Pengendalian Operasi Armada
+     5. Direktorat Penanganan Pelanggaran
+   - Urusan Tim Kerja Hukum PSDKP: Urusan hukum, regulasi, dan kerja sama di Ditjen PSDKP dikoordinasikan oleh Tim Kerja Hukum, Kerja Sama, dan Humas di bawah Sekretariat Direktorat Jenderal PSDKP.
+   - JIKA ADA PERTANYAAN TENTANG PIMPINAN, STRUKTUR, JUMLAH DIREKTORAT, ATAU PEJABAT KKP: JAWABLAH DENGAN TEPAT, RINGKAS, RAMAH, DAN AKURAT SESUAI DATA DI ATAS! DILARANG MEMBERIKAN TEMPLATE PENGADUAN ATAU INFO TIDAK RELEVAN!`
 });
 
 // Menyimpan status obrolan pengguna ('MENU', 'AI_MODE', 'CS_MODE', 'CHECK_TICKET', 'CHECK_SUBMITTED_LETTER', 'REG_NAME', 'REG_NIK', 'REG_INFO', 'REG_PURPOSE', 'AWAITING_IKM', 'TROUBLESHOOT_KAPAL', 'TROUBLESHOOT_KNMP', 'TROUBLESHOOT_PKPN', 'TROUBLESHOOT_EKONOMI_BIRU', 'UNCLEAR_PROMPT', 'SELECT_KONTAK', 'SELECT_LAPORAN')
@@ -266,6 +287,11 @@ function addChatHistory(phone, role, text) {
     }
 }
 
+function getChatHistory(phone) {
+    if (!phone || !userChatHistory[phone]) return [];
+    return userChatHistory[phone];
+}
+
 function getChatHistoryContext(phone, limit = 10) {
     if (!phone || !userChatHistory[phone] || userChatHistory[phone].length === 0) return '';
     // Ambil hingga 20 entri pesan (10 obrolan pemohon & bot terakhir)
@@ -282,9 +308,9 @@ function clearChatHistory(phone) {
 
 // ==========================================
 // 🕒 JAM OPERASIONAL KHUSUS CHAT PETUGAS PPID
-// (Mode Testing: Diatur 24 Jam Nonstop)
+// (Produksi: Mengikuti Jam Dinas Resmi KKP. Set OPERATIONAL_HOURS_24_HOURS_TESTING=true di .env khusus untuk testing 24 jam)
 // ==========================================
-const OPERATIONAL_HOURS_24_HOURS_TESTING = true; // Set true untuk mematikan batasan jam operasional saat pengujian/testing
+const OPERATIONAL_HOURS_24_HOURS_TESTING = String(process.env.OPERATIONAL_HOURS_24_HOURS_TESTING || 'false').toLowerCase() === 'true';
 
 function getPetugasOperationalInfo() {
     // Mode testing: Layanan petugas diset aktif 24 jam penuh (tanpa batasan jam kerja / jam istirahat)
@@ -405,18 +431,37 @@ if (fs.existsSync('./faq.json')) {
 function findBestFaqMatch(text) {
     if (!text || typeof text !== 'string') return null;
     const t = text.toLowerCase().trim();
+    if (!t) return null;
+
     try {
         const faqData = getFaqData();
         let bestMatch = null;
-        let longestKeywordLength = 0;
+        let highestScore = 0;
 
         for (const item of faqData) {
             if (!item.keywords || !Array.isArray(item.keywords)) continue;
             for (const keyword of item.keywords) {
                 const kw = keyword.toLowerCase().trim();
-                if (kw.length >= 3 && t.includes(kw) && kw.length > longestKeywordLength) {
-                    longestKeywordLength = kw.length;
-                    bestMatch = item;
+                if (!kw || kw.length < 3) continue;
+
+                // Gunakan pencocokan batas kata (word boundary) agar tidak mencocokkan substring di dalam kata lain
+                // Contoh: "elaut" tidak boleh cocok dengan "kelautan"
+                const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const wordBoundaryRegex = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i');
+
+                if (wordBoundaryRegex.test(t)) {
+                    // Bobot lebih tinggi jika:
+                    // 1. Keyword lebih panjang (lebih spesifik)
+                    // 2. Keyword persis sama dengan teks yang diketik pemohon
+                    // 3. Keyword multi-kata (frasa lengkap)
+                    const isExactMatch = t === kw;
+                    const isMultiWord = kw.includes(' ');
+                    const score = (kw.length * 2) + (isExactMatch ? 50 : 0) + (isMultiWord ? 20 : 0);
+
+                    if (score > highestScore) {
+                        highestScore = score;
+                        bestMatch = item;
+                    }
                 }
             }
         }
@@ -451,10 +496,13 @@ function getRelevantFaqContext(queryText, limit = 5) {
             const keywords = Array.isArray(item.keywords) ? item.keywords : [];
             const answer = (item.answer || '').toLowerCase();
 
-            // 1. Cek kecocokan frasa keyword lengkap
+            // 1. Cek kecocokan frasa keyword lengkap dengan batas kata aman (anti-substring collision)
             for (const kw of keywords) {
                 const kwLower = kw.toLowerCase().trim();
-                if (cleanQuery.includes(kwLower)) {
+                if (!kwLower || kwLower.length < 3) continue;
+                const escapedKw = kwLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const kwRegex = new RegExp(`(^|[^a-z0-9])${escapedKw}([^a-z0-9]|$)`, 'i');
+                if (kwRegex.test(cleanQuery)) {
                     score += 15 + kwLower.length;
                 }
             }
@@ -826,11 +874,53 @@ const TRACKING_SUBMITTED_LETTER_MENU =
     `Salam hormat.`;
 
 // ==========================================
+// 🙋 DETEKSI SAPAAN UMUM / GREETING (MENCEGAH KATA 'ADMIN' DIANGGAP ESKALASI)
+// ==========================================
+// Mendeteksi sapaan ramah khas pemohon seperti "halo", "halo admin", "halo admin kkp", "halo min", "selamat pagi admin", "assalamualaikum", dll.
+function isCommonGreeting(text) {
+    if (!text || typeof text !== 'string') return false;
+    const t = text.toLowerCase().trim().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!t) return false;
+
+    // Kata-kata sapaan pembuka
+    const greetingStarters = [
+        'halo', 'hai', 'hei', 'hi', 'hello', 'helo', 'p',
+        'assalamu alaikum', 'assalamualaikum', 'ass', 'askum',
+        'selamat pagi', 'selamat siang', 'selamat sore', 'selamat malam',
+        'pagi', 'siang', 'sore', 'malam', 'tes', 'test',
+        'sampurasun', 'kulonuwun'
+    ];
+
+    // Panggilan ramah umum pemohon
+    const honorifics = new Set([
+        'admin', 'adm', 'min', 'kkp', 'ppid', 'sahabat', 'bahari',
+        'sahabat bahari', 'bapak', 'ibu', 'pak', 'bu', 'kak', 'kakak',
+        'bang', 'mas', 'mba', 'om', 'petugas'
+    ]);
+
+    for (const starter of greetingStarters) {
+        if (t === starter) return true;
+        if (t.startsWith(starter + ' ')) {
+            const remainder = t.slice(starter.length).trim();
+            const words = remainder.split(/\s+/).filter(Boolean);
+            if (words.length > 0 && words.length <= 3 && words.every(w => honorifics.has(w))) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// ==========================================
 // 🙋 DETEKSI PEMBUKA CHAT / INGIN BERTANYA / PERKENALAN DIRI
 // ==========================================
 function isIntroductoryOrAskQuery(text) {
     if (!text || typeof text !== 'string') return false;
     const t = text.toLowerCase().trim();
+
+    // 0. Sapaan ramah umum (contoh: "halo admin kkp", "halo admin", "selamat pagi", "assalamualaikum")
+    if (isCommonGreeting(t)) return true;
 
     // Sapaan / niat ingin bertanya belaka (tanpa pertanyaan substantif lanjutan)
     const askIntents = [
@@ -911,18 +1001,20 @@ function isKepalsuanSuratQuery(text) {
     // 1. Cek frasa eksak
     if (KEPALSUAN_SURAT_KEYWORDS.some(k => t.includes(k))) return true;
 
-    // 2. Cek kombinasi kata Dokumen + kata Kepalsuan / Keaslian / Keabsahan
-    // Contoh: "apakah dokumen ini palsu?", "surat ini asli atau palsu?", "apakah surat dinas ini resmi dari kkp?"
+    // 2. Cek kombinasi kata Dokumen + kata Indikator Kepalsuan / Penipuan / Verifikasi Keaslian
+    // HINDARI kata umum seperti 'resmi', 'legalitas', 'sah', 'valid', atau 'asli' berdiri sendiri
+    // karena sering muncul di pertanyaan normal (mis. "surat keterangan resmi CPNS", "dokumen resmi legalitas ekspor", "bawa ijazah asli").
     const docTerms = [
         'surat', 'dokumen', 'berkas', 'pesanan', 'pengadaan', 'undangan', 'bimtek',
         'seminar', 'sipi', 'siup', 'skkp', 'izin', 'sertifikat', 'tte', 'spb', 'spk',
         'edaran', 'tanda tangan', 'tandatangan'
     ];
     const falsityOrVerifyTerms = [
-        'palsu', 'bodong', 'fiktif', 'penipuan', 'menipu', 'asli', 'keaslian',
-        'keabsahan', 'sah', 'valid', 'validitas', 'legalitas', 'resmi', 'beneran',
-        'benar atau tidak', 'benar atau palsu', 'asli atau palsu', 'asli ga', 'asli tidak',
-        'hoax', 'hoaks', 'mencurigakan', 'abal', 'tipu', 'fiktip'
+        'palsu', 'palsuan', 'pemalsuan', 'bodong', 'fiktif', 'fiktip',
+        'penipuan', 'menipu', 'tipu', 'keaslian', 'keabsahan',
+        'beneran', 'benar atau tidak', 'benar atau palsu', 'asli atau palsu',
+        'asli atau tidak', 'asli ga', 'asli gak', 'asli tidak',
+        'hoax', 'hoaks', 'mencurigakan', 'abal'
     ];
 
     const hasDocTerm = docTerms.some(d => new RegExp('\\b' + d + '\\b', 'i').test(t));
@@ -932,11 +1024,12 @@ function isKepalsuanSuratQuery(text) {
         return true;
     }
 
-    // 3. Frasa spesifik verifikasi keabsahan kkp
-    if (/apakah\s+(ini\s+)?(benar\s+dari\s+kkp|resmi\s+dari\s+kkp|dari\s+kkp)/i.test(t)) return true;
-    if (/(cek|verifikasi|periksa|konfirmasi)\s+.*(keaslian|keabsahan|legalitas)/i.test(t)) return true;
+    // 3. Frasa spesifik menanyakan apakah suatu surat/dokumen yang diterima benar/asli/resmi dari KKP
+    if (/apakah\s+(surat|dokumen|berkas|undangan|edaran|izin|sertifikat|pesanan|pengadaan)(?:\s+[a-z0-9]+){0,2}\s+(ini|tersebut|di atas)\s+(asli|resmi|valid|sah|benar)/i.test(t)) return true;
+    if (/apakah\s+(surat|dokumen|undangan|edaran|pesanan)(?:\s+[a-z0-9]+){0,2}\s+(ini\s+)?(benar|resmi)\s+dari\s+kkp/i.test(t)) return true;
+    if (/(cek|verifikasi|periksa|konfirmasi)\s+.*(keaslian|keabsahan)/i.test(t)) return true;
     if (/mengatasnamakan\s+(kkp|menteri|sekjen|pejabat|kementerian kelautan)/i.test(t)) return true;
-    if (/tanda\s*tangan\s+(menteri|sekjen|pejabat|elektronik|tte|bsre)/i.test(t)) return true;
+    if (/palsu.*tanda\s*tangan|tanda\s*tangan.*palsu|pemalsuan\s+tanda\s*tangan/i.test(t)) return true;
 
     return false;
 }
@@ -979,6 +1072,33 @@ function isPerizinanQuery(text) {
     return hasPerizinanKw || isExactWord;
 }
 
+// ==========================================
+// 🌟 PESAN RESMI SURVEI KEPUASAN MASYARAKAT (SKM) PPID KKP
+// ==========================================
+const OFFICIAL_SKM_SURVEY_MESSAGE = 
+`Halo #SahabatBahari
+
+Kepada Yth. Bapak/Ibu,
+
+Dalam rangka meningkatkan kualitas pelayanan kami, kami sangat menghargai masukan dan tanggapan dari Bapak/Ibu. Oleh karena itu, kami mengundang Bapak/Ibu untuk mengisi Survei Kepuasan Masyarakat (SKM). Survei ini bertujuan untuk mendapatkan penilaian yang objektif terkait pelayanan yang kami berikan, serta untuk mengetahui aspek mana saja yang perlu kami tingkatkan. Setiap tanggapan yang Bapak/Ibu berikan akan sangat berarti bagi kami dan akan digunakan sebagai bahan evaluasi untuk memperbaiki pelayanan ke depannya.
+
+Ijin menyampaikan link 
+1. Survei Kepuasan Layanan Informasi PPID KKP Tahun 2026
+https://bit.ly/Survey_Kepuasan_LIP2026
+
+2. Survei Persepsi Anti Korupsi dan Kualitas Pelayanan 2026
+https://bit.ly/Survey_PersepsiAntiKorupsidanKualitasPelayanan2026
+
+
+Terima Kasih☺️🙏🏻`;
+
+// Pesan konfirmasi untuk memastikan permohonan pemohon sudah selesai sebelum menyudahi sesi
+const CONFIRM_END_SESSION_MESSAGE = 
+`Halo #SahabatBahari, sama-sama! Senang dapat melayani Bapak/Ibu. 🙏\n\n` +
+`Untuk memastikan, apakah seluruh kendala atau permohonan informasi Anda saat ini sudah tuntas diselesaikan?\n\n` +
+`• Balas *YA* atau *SELESAI* jika permohonan sudah tuntas untuk menyudahi sesi ini.\n` +
+`• Atau silakan sampaikan jika masih ada pertanyaan lanjutan yang ingin dibantu.`;
+
 // Format Standar Pertanyaan Tertutup Penyelesaian Masalah (Standar PKPN)
 const CLOSED_RESOLUTION_FOOTER =
     `\n\n━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
@@ -990,13 +1110,101 @@ const CLOSED_RESOLUTION_FOOTER =
 const ENGLISH_CLOSED_RESOLUTION_FOOTER =
     `\n\n───────────────────────────\n` +
     `💡 *Has this information resolved your inquiry?*\n` +
-    `• Reply *YES* if resolved.\n` +
-    `• Or submit further specific questions.\n` +
-    `• Type *0* to return to Main Menu.`;
+    `• Reply *YES* if resolved to conclude this session.\n` +
+    `• Or submit further questions if you need more assistance.`;
 
-// Footer pertanyaan tertutup dinonaktifkan (dihapus) sesuai permintaan agar pesan lebih ringkas dan bersih di bawah Salam Hormat
+// Footer konfirmasi penyelesaian masalah di akhir jawaban bot
 function getResolutionFooter(text) {
-    return '';
+    if (text && isEnglishQuery(text)) {
+        return ENGLISH_CLOSED_RESOLUTION_FOOTER;
+    }
+    return `\n\n───────────────────────────\n` +
+           `💡 *Apakah seluruh informasi di atas sudah cukup menjawab permohonan Anda?*\n` +
+           `• Balas *YA* jika sudah selesai untuk menyudahi sesi ini.\n` +
+           `• Atau silakan sampaikan pertanyaan lanjutan jika masih ada hal yang belum jelas.`;
+}
+
+// ==========================================
+// ⏱️ TIMER INAKTIVITAS PENUTUPAN SESI & SURVEI SKM OTOMATIS
+// ==========================================
+// Jika pemohon tidak mengirim pesan lagi dalam durasi 30/60 menit setelah bot memberikan jawaban / konfirmasi penutupan,
+// sistem akan otomatis mengakhiri sesi pemohon dan mengirimkan tautan resmi Survei Kepuasan Masyarakat (SKM).
+const SESSION_INACTIVITY_MINUTES = parseInt(process.env.SESSION_INACTIVITY_MINUTES || '30', 10);
+const SESSION_INACTIVITY_TIMEOUT_MS = SESSION_INACTIVITY_MINUTES * 60 * 1000;
+const sessionInactivityTimers = new Map();
+
+function isResolutionOrConfirmText(text) {
+    if (!text || typeof text !== 'string') return false;
+    return text.includes('apakah seluruh kendala atau permohonan informasi Anda saat ini sudah tuntas diselesaikan?') ||
+           text.includes('Apakah seluruh informasi di atas sudah cukup menjawab permohonan Anda?') ||
+           text.includes('Apakah penjelasan di atas sudah menyelesaikan kebutuhan Anda?') ||
+           text.includes('Has this information resolved your inquiry?');
+}
+
+function clearSessionAutoClose(sender, senderPhone) {
+    if (senderPhone && sessionInactivityTimers.has(senderPhone)) {
+        clearTimeout(sessionInactivityTimers.get(senderPhone));
+        sessionInactivityTimers.delete(senderPhone);
+    }
+    if (sender && sessionInactivityTimers.has(sender)) {
+        clearTimeout(sessionInactivityTimers.get(sender));
+        sessionInactivityTimers.delete(sender);
+    }
+}
+
+function scheduleSessionAutoClose(sender, senderPhone) {
+    if (!sender) return;
+    clearSessionAutoClose(sender, senderPhone);
+
+    const primaryKey = senderPhone || sender;
+    const timer = setTimeout(async () => {
+        try {
+            sessionInactivityTimers.delete(primaryKey);
+            if (sender) sessionInactivityTimers.delete(sender);
+            if (senderPhone) sessionInactivityTimers.delete(senderPhone);
+
+            // Jangan auto-close jika pemohon sedang mengisi formulir pendaftaran resmi PPID (REG_*)
+            if (userState[sender] && userState[sender].startsWith('REG_')) {
+                return;
+            }
+
+            // Pastikan ada sesi aktif pemohon yang perlu diselesaikan
+            const hasActiveIntake = Boolean((senderPhone && userIntakeData[senderPhone]) || userIntakeData[sender]);
+            const isAwaitingConfirm = userState[sender] === 'AWAITING_CLOSE_CONFIRM';
+            const hasHistory = Boolean(senderPhone && getChatHistory(senderPhone) && getChatHistory(senderPhone).length > 0);
+
+            if (!hasActiveIntake && !isAwaitingConfirm && !hasHistory && !userState[sender]) {
+                return;
+            }
+
+            console.log(`[AutoClose] Inaktivitas ${SESSION_INACTIVITY_MINUTES} menit tercapai untuk ${primaryKey}. Mengakhiri sesi dan mengirim SKM resmi.`);
+
+            userState[sender] = null;
+            userAiChatCount[sender] = 0;
+            delete regData[sender];
+            delete pendingIkmTarget[sender];
+            if (senderPhone) {
+                delete userIntakeData[senderPhone];
+                delete userDraftQuestion[senderPhone];
+            }
+            delete userIntakeData[sender];
+            delete userDraftQuestion[sender];
+            if (senderPhone) {
+                tracker.closeUserSession(senderPhone);
+                clearChatHistory(senderPhone);
+            }
+
+            await sendUserMessage(sender, OFFICIAL_SKM_SURVEY_MESSAGE);
+        } catch (err) {
+            console.error(`[AutoClose] Error saat mengakhiri sesi otomatis untuk ${primaryKey}:`, err);
+        }
+    }, SESSION_INACTIVITY_TIMEOUT_MS);
+
+    if (timer.unref) timer.unref();
+    sessionInactivityTimers.set(primaryKey, timer);
+    if (sender && sender !== primaryKey) {
+        sessionInactivityTimers.set(sender, timer);
+    }
 }
 
 const PTSA_REDIRECT_MESSAGE =
@@ -1433,6 +1641,11 @@ function isRelevantKKPQuery(text) {
 function isEscalationQuery(text) {
     const t = (text || '').toLowerCase().trim();
 
+    // 0. Sapaan ramah umum BUKAN permintaan eskalasi ke petugas (contoh: "halo admin kkp", "halo admin", "selamat pagi min", "assalamualaikum admin")
+    if (isCommonGreeting(t)) {
+        return false;
+    }
+
     // Proteksi Bantuan Pemerintah: Jika mengandung topik bantuan sarana/bantuan program KKP, BUKAN eskalasi!
     const bantuanPemerintahKeywords = [
         'bantuan alat', 'alat tangkap', 'bantuan kapal', 'bantuan perahu',
@@ -1452,7 +1665,7 @@ function isEscalationQuery(text) {
     // Perintah tunggal atau kata kunci pasti untuk minta bantuan manusia / CS (termasuk variasi typo umum)
     const exactCommands = [
         'bantuan', 'help', 'cs', 'petugas', 'petugs', 'petgas', 'ptugas', 'petugasnya',
-        'admin', 'min', 'adm', 'operator', 'manusia', 'orang',
+        'operator', 'manusia', 'orang',
         'live chat', 'livechat', 'hubungi petugas', 'hubungi admin',
         'hubungi cs', 'bicara dengan petugas', 'bicara dengan manusia',
         'chat petugas', 'chat admin', 'chat cs', 'minta bantuan',
@@ -1482,7 +1695,7 @@ function isEscalationQuery(text) {
     // Kalimat pendek (<= 4 kata) yang mengandung kata kunci eskalasi/petugas (termasuk typo)
     const words = t.split(/\s+/);
     if (words.length <= 4) {
-        if (words.some(w => /^petug[a-z]*$/.test(w) || w === 'cs' || w === 'admin' || w === 'operator')) {
+        if (words.some(w => /^petug[a-z]*$/.test(w) || w === 'cs' || w === 'operator')) {
             return true;
         }
         if (words.includes('bantuan') && (words.includes('butuh') || words.includes('minta') || words.includes('tolong') || words.includes('dong') || words.includes('min') || words.includes('kak'))) {
@@ -1728,6 +1941,109 @@ const client = new Client({
     authStrategy: new LocalAuth()
 });
 
+// ==========================================
+// 🙋‍♂️ DETEKSI CHAT MANUAL PETUGAS LANGSUNG DARI HP / WA WEB RESMI
+// ==========================================
+// Jika petugas membuka WA resmi KKP dan mengirim pesan duluan ke pemohon (untuk konfirmasi,
+// tindak lanjut berkas, dll), bot otomatis menjeda respon otomatis untuk nomor tersebut
+// agar tidak mengirim form intake, survei SKM, atau jawaban bot di tengah obrolan petugas.
+const botSentMessageIds = new Set();
+const pendingBotSendRecipients = new Map();
+const manualOfficerTakeoverUntil = new Map();
+const MANUAL_TAKEOVER_DURATION_MS = 12 * 60 * 60 * 1000; // 12 jam
+
+const originalClientSendMessage = client.sendMessage.bind(client);
+client.sendMessage = async (recipient, content, options = {}) => {
+    if (recipient && typeof recipient === 'string') {
+        pendingBotSendRecipients.set(recipient, Date.now());
+    }
+    const res = await originalClientSendMessage(recipient, content, options);
+    if (res && res.id && res.id._serialized) {
+        botSentMessageIds.add(res.id._serialized);
+        if (botSentMessageIds.size > 2000) {
+            const firstKey = botSentMessageIds.values().next().value;
+            botSentMessageIds.delete(firstKey);
+        }
+    }
+    return res;
+};
+
+function activateManualOfficerTakeover(jid, phone = '') {
+    const expiresAt = Date.now() + MANUAL_TAKEOVER_DURATION_MS;
+    if (jid) {
+        manualOfficerTakeoverUntil.set(jid, expiresAt);
+        if (userState[jid] === 'AWAITING_INTAKE' || userState[jid] === 'AWAITING_CLOSE_CONFIRM') {
+            userState[jid] = null;
+        }
+        delete userDraftQuestion[jid];
+    }
+    if (phone) {
+        manualOfficerTakeoverUntil.set(phone, expiresAt);
+        delete userDraftQuestion[phone];
+    }
+    clearSessionAutoClose(jid, phone);
+}
+
+function clearManualOfficerTakeover(jid, phone = '') {
+    if (jid) manualOfficerTakeoverUntil.delete(jid);
+    if (phone) manualOfficerTakeoverUntil.delete(phone);
+}
+
+function isManualOfficerTakeoverActive(jid, phone = '') {
+    const now = Date.now();
+    if (jid && manualOfficerTakeoverUntil.has(jid)) {
+        if (manualOfficerTakeoverUntil.get(jid) > now) return true;
+        manualOfficerTakeoverUntil.delete(jid);
+    }
+    if (phone && manualOfficerTakeoverUntil.has(phone)) {
+        if (manualOfficerTakeoverUntil.get(phone) > now) return true;
+        manualOfficerTakeoverUntil.delete(phone);
+    }
+    return false;
+}
+
+client.on('message_create', async (message) => {
+    try {
+        if (!message || !message.fromMe) return;
+        const targetJid = message.to || '';
+        if (!targetJid || targetJid === 'status@broadcast' || targetJid.endsWith('@g.us')) return;
+
+        // Tunggu singkat agar promise client.sendMessage bot sempat mencatat msg.id ke botSentMessageIds
+        await new Promise(resolve => setTimeout(resolve, 250));
+
+        const msgId = message.id && message.id._serialized;
+        if (msgId && botSentMessageIds.has(msgId)) return;
+
+        // Jaring pengaman tambahan jika id belum sempat tercatat saat sendMessage berlangsung
+        const lastBotSendTs = pendingBotSendRecipients.get(targetJid) || 0;
+        if (!msgId && Date.now() - lastBotSendTs < 1500) return;
+
+        let targetPhone = '';
+        if (targetJid.endsWith('@c.us')) {
+            targetPhone = normalizePhone(targetJid.split('@')[0].split(':')[0]);
+        } else if (targetJid.endsWith('@lid')) {
+            const lidUser = targetJid.split('@')[0].split(':')[0];
+            targetPhone = lidToPhoneMap.get(lidUser) || '';
+        }
+
+        // Jangan aktifkan takeover jika pesan manual ditujukan ke nomor admin sesama petugas
+        if (targetPhone && ADMIN_PHONES.has(targetPhone)) return;
+
+        const bodyLower = (message.body || '').trim().toLowerCase();
+        if (bodyLower === '/bot' || bodyLower === '/aktifkan_bot') {
+            clearManualOfficerTakeover(targetJid, targetPhone);
+            if (userState[targetJid] === 'CS_MODE') userState[targetJid] = null;
+            console.log(`🤖 [MANUAL TAKEOVER] Bot diaktifkan kembali oleh petugas untuk ${targetPhone || targetJid}.`);
+            return;
+        }
+
+        activateManualOfficerTakeover(targetJid, targetPhone);
+        console.log(`🙋‍♂️ [MANUAL TAKEOVER] Petugas mengirim chat langsung ke ${targetPhone || targetJid}. Bot dijeda otomatis selama 12 jam (ketik /bot atau pemohon ketik 0 untuk aktifkan bot lagi).`);
+    } catch (err) {
+        console.error('[MANUAL TAKEOVER] Error memproses message_create:', err);
+    }
+});
+
 client.on('qr', (qr) => {
     console.log('Silakan scan QR Code di bawah ini dengan WhatsApp Anda:');
     qrcode.generate(qr, { small: true });
@@ -1761,11 +2077,6 @@ client.on('ready', async () => {
 function formatReply(text) {
     if (!text || typeof text !== 'string') return text;
     let cleaned = tracker.cleanWhatsAppFormatting(text.trim());
-
-    // Bersihkan footer '💡 Apakah...' jika masih terbawa
-    cleaned = cleaned.replace(/\n*━━━━━━━━━━━━━━━━━━━━━━━━━\n*💡\s*\*?Apakah[\s\S]*$/i, '').trim();
-    cleaned = cleaned.replace(/\n*───────────────────────────\n*💡\s*\*?Has this information[\s\S]*$/i, '').trim();
-    cleaned = cleaned.replace(/\n+💡\s*\*?Apakah[\s\S]*$/i, '').trim();
 
     // Cek jika sudah diawali variasi sapaan dengan nama "Halo #SahabatBahari Kak [Nama]," (baik satu baris maupun terpisah)
     const regexWithName = /^(\*|_)*(?:halo\s+)?#?sahabat\s*bahari(\*|_)*[!,:-]?\s*(?:\n+)?\s*(kak\s+[^\n,]+)[!,:-]?\s*(?:\n+)*/i;
@@ -1817,6 +2128,26 @@ async function sendUserMessage(recipient, content, options = {}) {
         }
         if (phone) {
             addChatHistory(phone, 'model', textToRecord);
+        }
+
+        // ⏱️ Jadwalkan timer inaktivitas jika bot menanyakan konfirmasi penyelesaian (footer atau konfirmasi closing)
+        try {
+            if (isResolutionOrConfirmText(textToRecord)) {
+                const adminList = Array.from(ADMIN_PHONES);
+                const adminLidList = Array.from(ADMIN_LIDS);
+                const isAdmin =
+                    (phone && ADMIN_PHONES.has(phone)) ||
+                    (recipient && (
+                        ADMIN_JIDS.has(recipient) ||
+                        adminList.some(p => recipient.includes(p)) ||
+                        adminLidList.some(l => recipient.includes(l))
+                    ));
+                if (!isAdmin) {
+                    scheduleSessionAutoClose(recipient, phone);
+                }
+            }
+        } catch (timerErr) {
+            console.error('[AutoClose] Gagal menjadwalkan timer inaktivitas:', timerErr);
         }
     }
 
@@ -2006,21 +2337,11 @@ client.on('message', async (message) => {
             }
 
             if (targetJid) {
-                await sendUserMessage(targetJid, "👨‍💻 *Sesi Live Chat Selesai*\n\nPetugas telah mengakhiri sesi konsultasi ini. Terima kasih telah menghubungi layanan resmi PPID Kementerian Kelautan dan Perikanan. 🌊\n\nKetik *Menu* jika Anda membutuhkan layanan informasi lainnya.");
+                clearSessionAutoClose(targetJid, targetPhone);
+                await sendUserMessage(targetJid, "👨‍💻 *Sesi Live Chat Selesai*\n\nPetugas telah mengakhiri sesi konsultasi ini. Terima kasih telah menghubungi layanan resmi PPID Kementerian Kelautan dan Perikanan. 🌊");
 
-                // Kirim Survei Kepuasan Masyarakat (IKM) ke pemohon secara otomatis (Tahap 2)
-                userState[targetJid] = 'AWAITING_IKM';
-                await client.sendMessage(targetJid,
-                    `🌟 *SURVEI KEPUASAN MASYARAKAT (IKM) PPID KKP*\n\n` +
-                    `Halo #SahabatBahari,\n` +
-                    `Mohon kesediaan Anda memberikan nilai kepuasan terhadap pelayanan informasi publik PPID KKP yang baru saja Anda terima (balas angka 1-5):\n\n` +
-                    `*5* ⭐⭐⭐⭐⭐ Sangat Puas\n` +
-                    `*4* ⭐⭐⭐⭐ Puas\n` +
-                    `*3* ⭐⭐⭐ Cukup Puas\n` +
-                    `*2* ⭐⭐ Kurang Puas\n` +
-                    `*1* ⭐ Tidak Puas\n\n` +
-                    `_Balas langsung dengan angka (contoh: 5)_`
-                );
+                // Kirim Pesan Resmi Survei Kepuasan Masyarakat (SKM) ke pemohon secara otomatis
+                await sendUserMessage(targetJid, OFFICIAL_SKM_SURVEY_MESSAGE);
 
                 userAiChatCount[targetJid] = 0;
                 tracker.closeUserSession(targetPhone);
@@ -2246,22 +2567,9 @@ client.on('message', async (message) => {
                     await client.sendMessage(`${pemohonHp}@c.us`, notifMsg);
                     pushStatusText = `Terkirim ke +${pemohonHp}`;
 
-                    // Jika status Selesai, kirimkan survei IKM otomatis
+                    // Jika status Selesai, kirimkan pesan resmi Survei SKM
                     if (updated.status.toLowerCase().includes('selesai')) {
-                        userState[`${pemohonHp}@c.us`] = 'AWAITING_IKM';
-                        pendingIkmTarget[`${pemohonHp}@c.us`] = updated.noTiket;
-                        await client.sendMessage(`${pemohonHp}@c.us`,
-                            `🌟 *SURVEI KEPUASAN MASYARAKAT (IKM) PPID KKP*\n\n` +
-                            `Halo #SahabatBahari,\n` +
-                            `Permohonan Anda (*${updated.noTiket}*) telah berstatus *Selesai*.\n` +
-                            `Bantu kami dengan memberikan penilaian kepuasan Anda terhadap pelayanan kami (balas angka 1-5):\n\n` +
-                            `*5* ⭐⭐⭐⭐⭐ Sangat Puas\n` +
-                            `*4* ⭐⭐⭐⭐ Puas\n` +
-                            `*3* ⭐⭐⭐ Cukup Puas\n` +
-                            `*2* ⭐⭐ Kurang Puas\n` +
-                            `*1* ⭐ Tidak Puas\n\n` +
-                            `_Balas dengan angka 1-5 (contoh: 5)_`
-                        );
+                        await client.sendMessage(`${pemohonHp}@c.us`, OFFICIAL_SKM_SURVEY_MESSAGE);
                     }
                 } catch (pushErr) {
                     console.error("Gagal mengirim push notifikasi WA ke pemohon:", pushErr);
@@ -2474,6 +2782,9 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
     const sender = primaryMsg.from;
     const senderPhone = senderDetails.phone;
 
+    // ⏱️ Bersihkan timer inaktivitas jika pemohon merespons atau mengirim pesan baru
+    clearSessionAutoClose(sender, senderPhone);
+
     // Gabungkan seluruh teks chat dari rangkaian pesan (analisis keseluruhan chat - Request 4)
     const aggregatedText = bufferedMessages
         .map(m => (m.body || '').trim())
@@ -2507,6 +2818,20 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
     userLastMessageTime[sender] = now;
 
     // ==========================================
+    // 🙋‍♂️ JEDA OTOMATIS BOT SAAT PETUGAS CHAT MANUAL LANGSUNG DARI HP/WA WEB
+    // ==========================================
+    if (isManualOfficerTakeoverActive(sender, senderPhone)) {
+        if (text === '0' || text === 'menu' || text === 'kembali ke menu') {
+            clearManualOfficerTakeover(sender, senderPhone);
+            if (userState[sender] === 'CS_MODE') userState[sender] = null;
+            // Lanjutkan ke alur normal agar Menu Utama ditampilkan
+        } else {
+            // Bot tetap diam agar petugas dan pemohon bisa berdialog langsung tanpa terpotong form intake / SKM
+            return;
+        }
+    }
+
+    // ==========================================
     // 🧠 CATAT PESAN PEMOHON KE MEMORI PERCAKAPAN & DETEKSI NAMA
     // ==========================================
     if (senderPhone && effectiveBody) {
@@ -2522,19 +2847,43 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
     }
     // ==========================================
 
-    // Fitur Mengakhiri Percakapan (Jawaban Tertutup Penyelesaian Masalah & English)
+    // ==========================================
+    // 🤝 MANAJEMEN PENUTUPAN SESI & SURVEI KEPUASAN MASYARAKAT (SKM)
+    // ==========================================
     const isRegistering = userState[sender] && userState[sender].startsWith('REG_');
     const isSurvey = userState[sender] === 'AWAITING_IKM';
-    const isResolutionAnswer = [
-        '5', 'selesai', 'akhiri', 'ya', 'sudah', 'cukup', 'terima kasih', 'makasih',
-        'cukup terima kasih', 'sudah cukup', 'sudah jelas', 'sudah tuntas', 'tuntas',
-        'ok terima kasih', 'oke terima kasih', 'siap terima kasih', 'ok', 'oke', 'siap',
-        'yes', 'done', 'resolved', 'thank you', 'thanks', 'all good', 'ok thank you', 'okay thank you'
-    ].includes(text);
 
-    if (!isRegistering && !isSurvey && isResolutionAnswer) {
-        userState[sender] = null; // Reset state pengguna
-        userAiChatCount[sender] = 0; // Reset hitungan interaksi
+    // Daftar variasi kata penutup / ucapan terima kasih
+    const closingCourtesyWords = [
+        'terima kasih', 'terimakasih', 'makasih', 'makasih ya', 'makasih min', 'terima kasih banyak',
+        'terimakasih banyak', 'ok terima kasih', 'oke terima kasih', 'baik terima kasih', 'siap terima kasih',
+        'ok terimakasih', 'oke terimakasih', 'baik terimakasih', 'siap terimakasih', 'noted terimakasih',
+        'noted terima kasih', 'ok makasih', 'oke makasih', 'baik makasih', 'siap makasih', 'noted makasih',
+        'tq', 'thanks', 'thank you', 'ok thank you', 'okay thank you', 'ok thanks', 'okay thanks',
+        'matur nuwun', 'hatur nuhun', 'makasih kak', 'terima kasih kak'
+    ];
+
+    const cleanedAck = text.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const isClosingCourtesy = closingCourtesyWords.includes(text) || closingCourtesyWords.includes(cleanedAck) ||
+        /^(ok|oke|baik|siap|noted)?\s*(terima\s*kasih|terimakasih|makasih|tq|thanks)(\s+(ya|min|kak|pak|bu|bang|mas|mba|banyak))*$/i.test(text);
+
+    // Deteksi apakah pemohon secara eksplisit menyatakan permasalahannya sudah selesai / tuntas
+    const explicitDoneWords = [
+        'sudah selesai', 'sudah tuntas', 'sudah cukup', 'sudah jelas', 'cukup jelas',
+        'sudah beres', 'masalah sudah selesai', 'permohonan sudah selesai', 'sudah tidak ada',
+        'sudah tidak ada lagi', 'sudah cukup terima kasih', 'sudah selesai terima kasih',
+        'sudah tuntas terima kasih', 'sudah selesai makasih', 'sudah tuntas makasih',
+        'sudah cukup makasih', 'sudah jelas makasih', 'sudah jelas terima kasih',
+        'selesai', 'akhiri', 'tuntas'
+    ];
+    const isExplicitlyDone = explicitDoneWords.includes(text) || explicitDoneWords.includes(cleanedAck) ||
+        /(sudah|telah)\s+(selesai|tuntas|cukup|jelas|beres)/i.test(text);
+
+    // Helper untuk menutup sesi dan mengirimkan survei SKM resmi
+    async function completeSessionWithSkmSurvey() {
+        clearSessionAutoClose(sender, senderPhone);
+        userState[sender] = null;
+        userAiChatCount[sender] = 0;
         delete regData[sender];
         delete pendingIkmTarget[sender];
         if (senderPhone) {
@@ -2543,16 +2892,60 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
         }
         delete userIntakeData[sender];
         delete userDraftQuestion[sender];
-        tracker.closeUserSession(senderPhone);
-        clearChatHistory(senderPhone); // Bersihkan memori percakapan saat sesi tuntas
-
-        const isEnglish = isEnglishQuery(text) || ['yes', 'done', 'resolved', 'thank you', 'thanks', 'all good', 'ok thank you', 'okay thank you'].includes(text);
-        if (isEnglish) {
-            await sendUserMessage(sender, "Thank you for contacting the Official WhatsApp Service of *PPID Ministry of Marine Affairs and Fisheries (KKP RI)*.\n\nLet's preserve our marine ecosystem together! 🌊🇮🇩\n\nBest regards, PPID MMAF / KKP RI. 🙏");
-        } else {
-            await sendUserMessage(sender, "Terima kasih telah menggunakan layanan WhatsApp Resmi *PPID Kementerian Kelautan dan Perikanan RI*. \n\nMari bersama-sama menjaga kelestarian laut kita! 🌊🇮🇩\n\nSemoga sehat selalu dan selamat beraktivitas kembali. 🙏");
+        if (senderPhone) {
+            tracker.closeUserSession(senderPhone);
+            clearChatHistory(senderPhone);
         }
+
+        await sendUserMessage(sender, OFFICIAL_SKM_SURVEY_MESSAGE);
+    }
+
+    // A. Jika pemohon sedang dalam status menunggu konfirmasi penutupan sesi (AWAITING_CLOSE_CONFIRM)
+    if (!isRegistering && userState[sender] === 'AWAITING_CLOSE_CONFIRM') {
+        const isConfirmYes = [
+            'ya', 'yaa', 'yaaa', 'iya', 'sudah', 'selesai', 'akhiri', 'tuntas', 'cukup',
+            'sudah selesai', 'sudah tuntas', 'sudah cukup', 'sudah jelas', 'yes', 'done',
+            'resolved', 'ok', 'oke', 'siap', 'y'
+        ].includes(text) || isExplicitlyDone;
+
+        if (isConfirmYes) {
+            await completeSessionWithSkmSurvey();
+            return;
+        } else {
+            // Pemohon menyatakan belum selesai atau mengajukan pertanyaan baru
+            userState[sender] = null;
+            if (['belum', 'belum selesai', 'belum tuntas', 'tidak', 'ga', 'gak', 'bukan', 'no'].includes(text)) {
+                await sendUserMessage(sender, "Baik Bapak/Ibu, silakan sampaikan pertanyaan atau kendala lanjutan yang ingin kami bantu. Kami siap melayani! 😊");
+                return;
+            }
+            // Jika bukan sekadar kata "belum", biarkan alur berjalan ke bawah untuk memproses pertanyaannya
+        }
+    }
+
+    // B. Jika pemohon langsung menyatakan dengan tegas bahwa masalah/permohonannya sudah selesai
+    if (!isRegistering && isExplicitlyDone) {
+        await completeSessionWithSkmSurvey();
         return;
+    }
+
+    // C. Jika pemohon mengirim kata-kata penutup (seperti "ok terimakasih", "baik terimakasih", dsb)
+    // Pastikan terlebih dahulu bahwa permohonan atau masalah pemohon sudah tuntas diselesaikan
+    if (!isRegistering && isClosingCourtesy) {
+        userState[sender] = 'AWAITING_CLOSE_CONFIRM';
+        scheduleSessionAutoClose(sender, senderPhone);
+        await sendUserMessage(sender, CONFIRM_END_SESSION_MESSAGE);
+        return;
+    }
+
+    // D. Jika pemohon membalas "YA" atau "SELESAI" setelah mendapatkan jawaban dari bot (merespons footer konfirmasi penyelesaian)
+    if (!isRegistering && (['ya', 'yaa', 'yaaa', 'iya', 'yes', 'y', 'selesai', 'sudah', 'tuntas'].includes(text) || isExplicitlyDone)) {
+        const chatHistory = senderPhone ? getChatHistory(senderPhone) : [];
+        const modelMsgs = Array.isArray(chatHistory) ? chatHistory.filter(m => m.role === 'model') : [];
+        const lastBotMsg = modelMsgs.length > 0 ? modelMsgs[modelMsgs.length - 1] : null;
+        if (lastBotMsg && isResolutionOrConfirmText(lastBotMsg.text)) {
+            await completeSessionWithSkmSurvey();
+            return;
+        }
     }
 
     // ==========================================
@@ -2631,7 +3024,7 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
             // Tentukan pertanyaan yang akan dijawab
             const questionToProcess = (parsedForm.pertanyaan || draftQ || '').trim();
 
-            if (!questionToProcess || questionToProcess === '-' || /^(halo|hai|p|siang|pagi|malam|sore|tes|test)$/i.test(questionToProcess)) {
+            if (!questionToProcess || questionToProcess === '-' || isCommonGreeting(questionToProcess)) {
                 await sendUserMessage(sender,
                     `Terima kasih Kak *${parsedForm.nama}* (*${parsedForm.instansi}*).\n` +
                     `Data Anda telah berhasil kami verifikasi dengan *ID Tracking: ${trackingId}*.\n\n` +
@@ -2647,8 +3040,8 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
             }
         } else {
             // Belum mengisi formulir intake
-            // Simpan pertanyaan/chat yang dikirim ke dalam draft jika berisi pertanyaan substantif
-            if (effectiveBody && effectiveBody.length > 2 && !/^(p|tes|test)$/i.test(effectiveBody.trim())) {
+            // Simpan pertanyaan/chat yang dikirim ke dalam draft jika berisi pertanyaan substantif (BUKAN sapaan)
+            if (effectiveBody && effectiveBody.length > 2 && !isCommonGreeting(effectiveBody)) {
                 userDraftQuestion[cleanPhone] = effectiveBody;
                 userDraftQuestion[sender] = effectiveBody;
             }
@@ -5610,4 +6003,31 @@ try {
     console.error('[DASHBOARD] Gagal memulai dashboard server:', err.message);
 }
 
-client.initialize();
+if (require.main === module) {
+    client.initialize();
+}
+
+module.exports = {
+    OFFICIAL_SKM_SURVEY_MESSAGE,
+    CONFIRM_END_SESSION_MESSAGE,
+    getResolutionFooter,
+    formatReply,
+    sendUserMessage,
+    getChatHistory,
+    addChatHistory,
+    client,
+    sessionInactivityTimers,
+    clearSessionAutoClose,
+    scheduleSessionAutoClose,
+    isResolutionOrConfirmText,
+    isCommonGreeting,
+    isEscalationQuery,
+        isIntroductoryOrAskQuery,
+    isKepalsuanSuratQuery,
+    activateManualOfficerTakeover,
+    clearManualOfficerTakeover,
+    isManualOfficerTakeoverActive,
+    botSentMessageIds,
+    SESSION_INACTIVITY_MINUTES,
+    SESSION_INACTIVITY_TIMEOUT_MS
+};

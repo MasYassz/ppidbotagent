@@ -653,8 +653,33 @@ async function recordConversation({ phone, text, answer, source, aiModel, status
     }
 }
 
+// Normalisasi label Eselon I untuk pencocokan filter rekap & monitoring
+function normalizeEselonLabel(rawEselon) {
+    if (!rawEselon || typeof rawEselon !== 'string') return 'Setjen / PPID';
+    const lower = rawEselon.trim().toLowerCase();
+    if (!lower) return 'Setjen / PPID';
+    const map = [
+        { scope: 'Setjen / PPID', aliases: ['setjen / ppid', 'setjen', 'ppid', 'sekretariat jenderal', 'humas', 'biro', 'umum'] },
+        { scope: 'DJPT', aliases: ['djpt', 'ditjen perikanan tangkap', 'perikanan tangkap', 'tangkap'] },
+        { scope: 'DJPB', aliases: ['djpb', 'ditjen perikanan budidaya', 'ditjen perikanan budi daya', 'perikanan budidaya', 'perikanan budi daya', 'budidaya', 'budi daya'] },
+        { scope: 'PSDKP', aliases: ['psdkp', 'ditjen psdkp', 'pengawasan', 'ditjen pengawasan'] },
+        { scope: 'PKRL', aliases: ['pkrl', 'ditjen pkrl', 'ruang laut', 'pengelolaan kelautan'] },
+        { scope: 'PDSPKP', aliases: ['pdspkp', 'ditjen pdspkp', 'daya saing', 'penguatan daya saing'] },
+        { scope: 'BPPSDM', aliases: ['bppsdm', 'bppsdm kp', 'bpsdm', 'pendidikan', 'pelatihan', 'penyuluhan'] },
+        { scope: 'BPPMHKP', aliases: ['bppmhkp', 'bkipm', 'mutu', 'karantina', 'pengendalian mutu'] },
+        { scope: 'Itjen', aliases: ['itjen', 'inspektorat', 'inspektorat jenderal', 'wbs'] }
+    ];
+    for (const entry of map) {
+        if (lower === entry.scope.toLowerCase()) return entry.scope;
+    }
+    for (const entry of map) {
+        if (entry.aliases.some(a => lower === a || lower.includes(a))) return entry.scope;
+    }
+    return rawEselon.trim();
+}
+
 // Generate file Excel & CSV dengan format presisi sesuai template pengguna
-async function generateExcelRecap(customDateStr = null) {
+async function generateExcelRecap(customDateStr = null, eselonFilter = null) {
     const rekapData = loadRekapData();
     const dateLabel = customDateStr || rekapData.date || getTodayDateWIB();
     const displayDate = getDisplayDateWIB();
@@ -674,6 +699,12 @@ async function generateExcelRecap(customDateStr = null) {
                 } catch (e) {}
             }
         }
+    }
+
+    // Jika eselonFilter disetel (selain ALL / kosong), saring hanya sesi milik unit Eselon tersebut
+    const normalizedFilter = (eselonFilter && eselonFilter !== 'ALL') ? normalizeEselonLabel(eselonFilter) : null;
+    if (normalizedFilter) {
+        recordsArray = recordsArray.filter(r => normalizeEselonLabel(r.eselon) === normalizedFilter);
     }
 
     // Urutkan secara kronologis berdasarkan timestamp
@@ -945,14 +976,18 @@ async function generateExcelRecap(customDateStr = null) {
         currentRow++;
     });
 
-    const excelFileName = `Rekap_PPID_${dateLabel}.xlsx`;
+    const safeUnitSlug = normalizedFilter ? normalizedFilter.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '') : '';
+    const fileSuffix = safeUnitSlug ? `${safeUnitSlug}_${dateLabel}` : dateLabel;
+
+    const excelFileName = `Rekap_PPID_${fileSuffix}.xlsx`;
     const excelOutputPath = path.join(EXPORT_DIR, excelFileName);
     await workbook.xlsx.writeFile(excelOutputPath);
 
     // Selain Excel, kita juga buatkan file CSV pendamping dengan isi yang identik
-    const csvFileName = `Rekap_PPID_${dateLabel}.csv`;
+    const csvFileName = `Rekap_PPID_${fileSuffix}.csv`;
     const csvOutputPath = path.join(EXPORT_DIR, csvFileName);
-    let csvContent = `REGISTER PERMOHONAN INFORMASI & PENGADUAN PPID KKP,,,,,,,,,,,,\n`;
+    const unitTitleTag = normalizedFilter ? ` (UNIT ${normalizedFilter})` : '';
+    let csvContent = `REGISTER PERMOHONAN INFORMASI & PENGADUAN PPID KKP${unitTitleTag},,,,,,,,,,,,\n`;
     csvContent += `Tanggal Laporan: ${displayDate} | Waktu Pembuatan: ${currentTimeWIB} | Kanal: WhatsApp Resmi PPID KKP,,,,,,,,,,,,\n`;
     csvContent += `,,,,,,,,,,,,\n`;
     csvContent += `No,ID Tracking,Jenis Pengaduan,Sumber Pengaduan,Tanggal Diterima,Kategori Pengaduan,Uraian,Data Pelapor,Penanganan Verifikator,Penanganan Penelaah,Tindaklanjut Uraian,Status,Catatan\n`;

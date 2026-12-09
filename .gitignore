@@ -12,6 +12,7 @@ test-error.js
 data/
 !data/.gitkeep
 rekap/
+logs/
 *.xlsx
 *.csv
 scratch/
