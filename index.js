@@ -150,7 +150,39 @@ Nama Perusahaan/Perseorangan/Instansi :
 Pertanyaan :`;
 
 const userIntakeData = {}; // phone / sender -> { nama, email, instansi, trackingId, createdAt }
+const userKnownProfile = {}; // phone / sender -> { nama, email, instansi } (dipertahankan lintas sesi)
 const userDraftQuestion = {}; // phone / sender -> string
+
+function findKnownApplicantProfile(cleanPhone, senderJid = '') {
+    if (cleanPhone && userKnownProfile[cleanPhone]) return userKnownProfile[cleanPhone];
+    if (senderJid && userKnownProfile[senderJid]) return userKnownProfile[senderJid];
+    if (!cleanPhone) return null;
+
+    try {
+        const rekapData = tracker.loadRekapData();
+        const buckets = [rekapData.records || {}];
+        const archDates = Object.keys(rekapData.archive || {}).sort((a, b) => b.localeCompare(a));
+        for (const d of archDates) {
+            buckets.push(rekapData.archive[d] || {});
+        }
+        for (const bucket of buckets) {
+            const matches = Object.values(bucket)
+                .filter(r => (r.cleanPhone || '').toString() === cleanPhone && r.nama && r.nama !== '-' && r.email && r.email !== '-')
+                .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            if (matches.length > 0) {
+                const profile = {
+                    nama: matches[0].nama,
+                    email: matches[0].email,
+                    instansi: matches[0].instansi || 'Perseorangan'
+                };
+                userKnownProfile[cleanPhone] = profile;
+                if (senderJid) userKnownProfile[senderJid] = profile;
+                return profile;
+            }
+        }
+    } catch (_) {}
+    return null;
+}
 
 function parseApplicantForm(text, draftQuestion = '') {
     if (!text || typeof text !== 'string') return null;
@@ -3009,6 +3041,12 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
 
             userIntakeData[cleanPhone] = intakeRecord;
             userIntakeData[sender] = intakeRecord;
+            userKnownProfile[cleanPhone] = {
+                nama: parsedForm.nama,
+                email: parsedForm.email,
+                instansi: parsedForm.instansi
+            };
+            userKnownProfile[sender] = userKnownProfile[cleanPhone];
             delete userDraftQuestion[cleanPhone];
             delete userDraftQuestion[sender];
 
@@ -3039,16 +3077,40 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
                 message.body = questionToProcess;
             }
         } else {
-            // Belum mengisi formulir intake
-            // Simpan pertanyaan/chat yang dikirim ke dalam draft jika berisi pertanyaan substantif (BUKAN sapaan)
-            if (effectiveBody && effectiveBody.length > 2 && !isCommonGreeting(effectiveBody)) {
-                userDraftQuestion[cleanPhone] = effectiveBody;
-                userDraftQuestion[sender] = effectiveBody;
-            }
+            // Cek apakah pemohon sudah pernah mengisi biodata pada sesi sebelumnya (di memori atau arsip rekap)
+            const knownProfile = findKnownApplicantProfile(cleanPhone, sender);
+            if (knownProfile) {
+                const todayClean = (new Date()).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }).replace(/-/g, '');
+                const randSuffix = Math.floor(1000 + Math.random() * 9000);
+                const trackingId = `PPID-${todayClean}-${randSuffix}`;
 
-            userState[sender] = 'AWAITING_INTAKE';
-            await sendUserMessage(sender, INTAKE_PROMPT_TEMPLATE);
-            return;
+                const restoredIntake = {
+                    nama: knownProfile.nama,
+                    email: knownProfile.email,
+                    instansi: knownProfile.instansi,
+                    trackingId: trackingId,
+                    createdAt: Date.now()
+                };
+                userIntakeData[cleanPhone] = restoredIntake;
+                userIntakeData[sender] = restoredIntake;
+                userKnownName[cleanPhone] = knownProfile.nama;
+                userKnownName[sender] = knownProfile.nama;
+                if (userState[sender] === 'AWAITING_INTAKE') {
+                    userState[sender] = null;
+                }
+                console.log(`[INTAKE] Sesi baru otomatis menggunakan biodata tersimpan: ${knownProfile.nama} (${knownProfile.instansi}) - ID: ${trackingId}`);
+            } else {
+                // Belum pernah mengisi formulir intake
+                // Simpan pertanyaan/chat yang dikirim ke dalam draft jika berisi pertanyaan substantif (BUKAN sapaan)
+                if (effectiveBody && effectiveBody.length > 2 && !isCommonGreeting(effectiveBody)) {
+                    userDraftQuestion[cleanPhone] = effectiveBody;
+                    userDraftQuestion[sender] = effectiveBody;
+                }
+
+                userState[sender] = 'AWAITING_INTAKE';
+                await sendUserMessage(sender, INTAKE_PROMPT_TEMPLATE);
+                return;
+            }
         }
     }
 
@@ -6028,6 +6090,8 @@ module.exports = {
     clearManualOfficerTakeover,
     isManualOfficerTakeoverActive,
     botSentMessageIds,
+    findKnownApplicantProfile,
+    userKnownProfile,
     SESSION_INACTIVITY_MINUTES,
     SESSION_INACTIVITY_TIMEOUT_MS
 };
