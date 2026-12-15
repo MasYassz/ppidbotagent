@@ -1007,7 +1007,10 @@ const userLastMessageTime = {};
 const userLastWarningTime = {}; // Untuk menyimpan kapan terakhir user diberi peringatan diluar jam kerja
 const userLastBreakWarningTime = {}; // Untuk menyimpan kapan terakhir user diberi peringatan jam istirahat
 const userLastMediaConfirmTime = {}; // Untuk mencegah spam balasan saat user kirim banyak foto sekaligus
+const userLastCsAckTime = {}; // Untuk mencegah spam balasan konfirmasi antrean di CS_MODE
 const SPAM_COOLDOWN_MS = 2000; // jeda minimal 2 detik antar chat (bisa diubah)
+// Opsi Notif A: false = hanya kirim 1 notifikasi awal saat eskalasi ke petugas (tidak forward tiap chat lanjutan ke WA petugas)
+const ADMIN_FORWARD_EVERY_CS_MESSAGE = String(process.env.ADMIN_FORWARD_EVERY_CS_MESSAGE || 'false').toLowerCase() === 'true';
 
 // ==========================================
 // 🚨 DETEKSI PENGADUAN KEBERADAAN / KEBERATAN SURAT PALSU & DOKUMEN BODONG
@@ -1808,6 +1811,24 @@ function normalizePhone(num) {
         cleaned = '62' + cleaned.slice(1);
     }
     return cleaned;
+}
+
+function extractPhoneFromQuotedMessage(quotedMsg) {
+    if (!quotedMsg) return '';
+    const text = [quotedMsg.body, quotedMsg.caption].filter(Boolean).join('\n');
+    if (!text) return '';
+
+    const labelMatch = text.match(/(?:Dari Nomor|Nomor Pemohon|No\.?\s*Telp|No\.?\s*HP|No\.?\s*WhatsApp)\s*[:*]*\s*\+?([0-9][0-9\s-]{6,})/i);
+    if (labelMatch && labelMatch[1]) {
+        return normalizePhone(labelMatch[1]);
+    }
+
+    const waLinkMatch = text.match(/wa\.me\/([0-9]{8,16})/i);
+    if (waLinkMatch && waLinkMatch[1]) {
+        return normalizePhone(waLinkMatch[1]);
+    }
+
+    return '';
 }
 
 // Set & Map untuk identifikasi nomor Admin / Petugas resmi
@@ -2648,15 +2669,11 @@ client.on('message', async (message) => {
         if (message.hasQuotedMsg) {
             try {
                 const quotedMsg = await message.getQuotedMessage();
-                if (quotedMsg && quotedMsg.body) {
-                    // Regex fleksibel mendukung variasi format *Dari Nomor:* +628... atau Dari Nomor: +628...
-                    const match = quotedMsg.body.match(/(?:Dari Nomor|Nomor Pemohon)[^\d+]*\+?([0-9]+)/i);
-                    if (match && match[1]) {
-                        const quotedPhone = match[1];
-                        targetPhoneDisplay = quotedPhone;
-                        // Ambil JID asli pemohon dari mapping (agar jika pemohon menggunakan @lid tetap terkirim tepat)
-                        targetUserJid = phoneToOriginalJid.get(quotedPhone) || `${quotedPhone}@c.us`;
-                    }
+                const quotedPhone = extractPhoneFromQuotedMessage(quotedMsg);
+                if (quotedPhone) {
+                    targetPhoneDisplay = quotedPhone;
+                    // Ambil JID asli pemohon dari mapping (agar jika pemohon menggunakan @lid tetap terkirim tepat)
+                    targetUserJid = phoneToOriginalJid.get(quotedPhone) || `${quotedPhone}@c.us`;
                 }
             } catch (err) {
                 console.error("Gagal membaca kutipan pesan:", err);
@@ -3571,32 +3588,38 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
             `• Ketik */selesai* jika konsultasi sudah tuntas.\n` +
             `👉 *Chat Pribadi Langsung:* ${directWaLink}`;
 
-        // Teruskan ke semua nomor admin terdaftar (mendukung teks dan media)
-        let forwardedCount = 0;
-        let mediaObj = null;
-        if (message.hasMedia) {
-            try {
-                mediaObj = await message.downloadMedia();
-            } catch (e) {
-                console.error("Gagal mengunduh media dari pemohon:", e);
-            }
-        }
-
-        for (const admPhone of ADMIN_PHONES) {
-            try {
-                if (mediaObj) {
-                    await client.sendMessage(`${admPhone}@c.us`, mediaObj, { caption: forwardText });
-                } else {
-                    await client.sendMessage(`${admPhone}@c.us`, forwardText);
+        // Opsi Notif A: Default hanya 1 notifikasi awal saat eskalasi (connectUserToPetugas).
+        // Chat lanjutan di CS_MODE dicatat ke tracker/Dashboard tanpa membombardir WA pribadi petugas,
+        // kecuali jika ADMIN_FORWARD_EVERY_CS_MESSAGE=true di .env.
+        if (ADMIN_FORWARD_EVERY_CS_MESSAGE) {
+            let forwardedCount = 0;
+            let mediaObj = null;
+            if (message.hasMedia) {
+                try {
+                    mediaObj = await message.downloadMedia();
+                } catch (e) {
+                    console.error("Gagal mengunduh media dari pemohon:", e);
                 }
-                forwardedCount++;
-            } catch (e) {
-                console.error(`Gagal meneruskan chat ke Admin ${admPhone}:`, e);
             }
-        }
 
-        if (forwardedCount === 0) {
-            console.error("Gagal mem-forward pesan. Nomor Admin belum disetting dengan benar di .env");
+            for (const admPhone of ADMIN_PHONES) {
+                try {
+                    if (mediaObj) {
+                        await client.sendMessage(`${admPhone}@c.us`, mediaObj, { caption: forwardText });
+                    } else {
+                        await client.sendMessage(`${admPhone}@c.us`, forwardText);
+                    }
+                    forwardedCount++;
+                } catch (e) {
+                    console.error(`Gagal meneruskan chat ke Admin ${admPhone}:`, e);
+                }
+            }
+
+            if (forwardedCount === 0) {
+                console.error("Gagal mem-forward pesan. Nomor Admin belum disetting dengan benar di .env");
+            }
+        } else {
+            console.log(`💬 [CS_MODE] Pesan lanjutan dari +${pemohonPhone} dicatat ke Dashboard (Opsi Notif A: tidak spam ke WA admin).`);
         }
 
         tracker.recordConversation({
@@ -3608,19 +3631,23 @@ async function handleIncomingUserMessage(bufferedMessages, senderDetails) {
             status: 'PENDING'
         });
 
-        // Cek apakah chat masuk di luar jam operasional petugas
+        // Cek apakah chat masuk di luar jam operasional petugas (jangan spam balasan berulang jika pemohon kirim chat beruntun)
         const op = getPetugasOperationalInfo();
+        const shouldSendCsAck = !userLastCsAckTime[sender] || (now - userLastCsAckTime[sender] > 10 * 60 * 1000);
         if (!op.isOpen) {
             if (!userLastWarningTime[sender] || (now - userLastWarningTime[sender] > 3600000)) {
                 userLastWarningTime[sender] = now;
+                userLastCsAckTime[sender] = now;
                 const offlineNote = op.isBreak ?
-                    `☕ *Informasi:* Saat ini petugas sedang dalam jam istirahat dinas (11.40 - 13.00 WIB). Pesan Anda tetap diteruskan ke antrean dan akan dibalas setelah jam istirahat. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_` :
-                    `🌙 *Informasi:* Pesan Anda telah diteruskan ke antrean petugas. Saat ini layanan live chat sedang di luar jam kerja (08.00 - 15.30 WIB) dan akan dibalas pada hari kerja berikutnya. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_`;
+                    `☕ *Informasi:* Saat ini petugas sedang dalam jam istirahat dinas (11.40 - 13.00 WIB). Pesan Anda tetap tercatat di antrean dan akan dibalas setelah jam istirahat. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_` :
+                    `🌙 *Informasi:* Pesan Anda telah tercatat di antrean petugas. Saat ini layanan live chat sedang di luar jam kerja (08.00 - 15.30 WIB) dan akan dibalas pada hari kerja berikutnya. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_`;
                 await sendUserMessage(sender, offlineNote);
-            } else {
-                await sendUserMessage(sender, "✅ Pesan Anda telah diteruskan ke antrean Petugas Layanan PPID KKP. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_");
+            } else if (shouldSendCsAck) {
+                userLastCsAckTime[sender] = now;
+                await sendUserMessage(sender, "✅ Pesan Anda telah tercatat di antrean Petugas Layanan PPID KKP. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_");
             }
-        } else {
+        } else if (shouldSendCsAck) {
+            userLastCsAckTime[sender] = now;
             await sendUserMessage(sender, "✅ Pesan Anda telah diteruskan ke Petugas Layanan PPID KKP. Mohon ditunggu ya, petugas kami akan segera membalasnya. 🙏\n\n_(Ketik *0* untuk kembali ke Menu Utama)_");
         }
         return;
@@ -6092,6 +6119,8 @@ module.exports = {
     botSentMessageIds,
     findKnownApplicantProfile,
     userKnownProfile,
+    extractPhoneFromQuotedMessage,
+    ADMIN_FORWARD_EVERY_CS_MESSAGE,
     SESSION_INACTIVITY_MINUTES,
     SESSION_INACTIVITY_TIMEOUT_MS
 };
